@@ -1,4 +1,4 @@
-# 🔒 zk-vault
+[ 🔒 zk-vault
 
 Zero-knowledge encrypted vault for credentials, notes, and files. Encryption and key derivation run in the browser; the server stores ciphertext and a hashed login verifier only.
 
