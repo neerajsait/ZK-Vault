@@ -243,39 +243,8 @@ python -c "import os, base64; print(base64.b64encode(os.urandom(32)).decode())"
 
 #### 4. Configure `.env`
 
-Copy `.env.example` to `.env` and fill in your values:
+fill in your values in the '.env.example' and rename it as '.env' 
 
-```env
-# Flask
-SECRET_KEY=<32-byte-random-string>
-WTF_CSRF_SECRET_KEY=<another-32-byte-random-string>
-FORCE_HTTPS=false
-
-# Cryptographic keys (base64, 32 bytes each)
-VERIFIER_HMAC_KEY=<generated-key-1>
-EMAIL_ENCRYPTION_KEY=<generated-key-2>
-EMAIL_INDEX_KEY=<generated-key-3>
-
-# Redis
-REDIS_URL=redis://localhost:6379/0
-
-# MySQL
-MYSQL_HOST=localhost
-MYSQL_USER=your_mysql_user
-MYSQL_PASSWORD=your_mysql_password
-MYSQL_DB=secure_vault
-
-# SMTP (Gmail App Password recommended)
-MAIL_SERVER=smtp.gmail.com
-MAIL_PORT=587
-MAIL_USE_TLS=True
-MAIL_USERNAME=your_sender@gmail.com
-MAIL_PASSWORD=your_app_password
-
-# Quotas
-MAX_RECORDS_PER_USER=1000
-MAX_STORAGE_PER_USER_MB=100
-```
 
 #### 5. Run
 
@@ -311,7 +280,7 @@ ZK-Vault/
 ├── app.py               # Flask application
 ├── requirements.txt     # Python dependencies
 ├── package.json         # Frontend asset dependencies
-├── .env.example         # Environment variable template
+├── .env                 # Environment variable template
 ├── Dockerfile
 ├── docker-compose.yml
 ├── SECURITY.md
@@ -384,17 +353,6 @@ CREATE DATABASE secure_vault;
 ```
 
 **OTP emails not arriving** — Ensure `MAIL_USERNAME` / `MAIL_PASSWORD` are correct. Gmail requires an [App Password](https://support.google.com/accounts/answer/185833) (not your main password).
-
----
-
-## 🗺️ Roadmap
-
-- [ ] Screenshots and live demo
-- [ ] Alembic migrations (replace `create_all` + `ALTER TABLE at import`)
-- [x] Docker Compose file
-- [ ] Subresource Integrity (SRI) for client bundle
-- [ ] WebAuthn second factor
-- [ ] Independent security review
 
 ---
 
