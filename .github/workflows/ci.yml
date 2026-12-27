@@ -67,6 +67,8 @@ jobs:
   test:
     name: Integration Tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     services:
       mysql:
         image: mysql:8.0
@@ -103,9 +105,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pytest
+          pip install pytest pytest-cov
 
-      - name: Run integration tests
+      - name: Run integration tests with coverage
         env:
           ENABLE_INTEGRATION_TESTS: "1"
           TRUST_PROXY_HOPS: "0"
@@ -127,4 +129,49 @@ jobs:
           FORCE_HTTPS: "false"
         run: |
           alembic upgrade head
-          pytest tests/test_app_integration.py -v --tb=short
+          pytest tests/test_app_integration.py -v --tb=short --cov=app --cov-report=term-missing --cov-report=xml:coverage.xml --cov-report=json:coverage.json
+
+      - name: Build coverage badge JSON & job summary
+        if: always() && hashFiles('coverage.json') != ''
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          pct = json.loads(pathlib.Path("coverage.json").read_text())["totals"]["percent_covered"]
+          color = "brightgreen" if pct >= 80 else "green" if pct >= 70 else "yellowgreen" if pct >= 60 else "yellow" if pct >= 50 else "orange" if pct >= 40 else "red"
+          badge = {"schemaVersion": 1, "label": "coverage", "message": f"{pct:.1f}%", "color": color}
+          pathlib.Path("coverage-badge.json").write_text(json.dumps(badge))
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as f:
+                  f.write(f"### Integration Test Coverage\n\n`app.py`: **{pct:.1f}%**\n")
+          print(f"Coverage badge JSON: {badge}")
+          PY
+
+      - name: Upload coverage report
+        if: always() && hashFiles('coverage.xml') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: coverage.xml
+
+      - name: Publish coverage badge to badges branch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && hashFiles('coverage-badge.json') != ''
+        run: |
+          cp coverage-badge.json /tmp/coverage-badge.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin badges >/dev/null 2>&1; then
+            git fetch origin badges
+            git checkout -B badges origin/badges
+          else
+            git checkout --orphan badges
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+          cp /tmp/coverage-badge.json coverage.json
+          git add coverage.json
+          if git diff --cached --quiet; then
+            echo "Coverage badge unchanged."
+          else
+            git commit -m "chore: update coverage badge"
+            git push origin badges
+          fi

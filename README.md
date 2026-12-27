@@ -1,6 +1,7 @@
 # 🔒 ZK-Vault
 
 [![CI](https://github.com/neerajsait/ZK-Vault/actions/workflows/ci.yml/badge.svg)](https://github.com/neerajsait/ZK-Vault/actions/workflows/ci.yml)
+[![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/neerajsait/ZK-Vault/badges/coverage.json)](https://github.com/neerajsait/ZK-Vault/actions/workflows/ci.yml)
 
 Zero-knowledge encrypted vault for credentials, notes, and files. Encryption and key derivation run in the browser; the server stores ciphertext and a hashed login verifier only.
 
@@ -289,17 +290,17 @@ python -m unittest discover -s tests -v
 # Client-side Web Crypto (v1 + AAD), UI error handling & SRI checks
 node --test tests/test_crypto_and_ui.mjs
 
-# Real Flask test_client() integration tests (requires MySQL + Redis + alembic upgrade head)
-ENABLE_INTEGRATION_TESTS=1 TRUST_PROXY_HOPS=0 pytest tests/test_app_integration.py -v
+# Real Flask test_client() integration tests with coverage (requires MySQL + Redis + alembic upgrade head)
+ENABLE_INTEGRATION_TESTS=1 TRUST_PROXY_HOPS=0 pytest tests/test_app_integration.py -v --cov=app --cov-report=term-missing
 # PowerShell:
-# $env:ENABLE_INTEGRATION_TESTS="1"; $env:TRUST_PROXY_HOPS="0"; pytest tests/test_app_integration.py -v
+# $env:ENABLE_INTEGRATION_TESTS="1"; $env:TRUST_PROXY_HOPS="0"; pytest tests/test_app_integration.py -v --cov=app --cov-report=term-missing
 
 # End-to-end live HTTP smoke test (against a running server on BASE_URL)
 python tests/test_smoke.py
 ```
 
 > [!IMPORTANT]
-> Running `pytest tests/test_app_integration.py` or `python -m unittest discover -s tests` **without** `ENABLE_INTEGRATION_TESTS=1` skips all 5 Flask integration tests (`5 skipped`) instead of running them — don't treat skipped output as a pass. Likewise, `unittest discover` skips `tests/test_smoke.py` unless `ENABLE_SMOKE_TESTS=1` is set (or you invoke `python tests/test_smoke.py` / `python tests/test_app_integration.py` directly).
+> Running `pytest tests/test_app_integration.py` or `python -m unittest discover -s tests` **without** `ENABLE_INTEGRATION_TESTS=1` skips all 10 Flask integration tests (`10 skipped`) instead of running them — don't treat skipped output as a pass. Likewise, `unittest discover` skips `tests/test_smoke.py` unless `ENABLE_SMOKE_TESTS=1` is set (or you invoke `python tests/test_smoke.py` / `python tests/test_app_integration.py` directly).
 
 ### CI (GitHub Actions)
 
@@ -307,7 +308,7 @@ Every push runs three jobs (see `.github/workflows/ci.yml`):
 
 - **`security`** — `bandit -r app.py -ll` (fails on Medium/High), `pip-audit`, and `gitleaks`
 - **`unit-tests`** — installs `requirements.txt`, runs `pytest tests/test_security_units.py -v` and `node --test tests/test_crypto_and_ui.mjs`
-- **`test`** — starts MySQL 8.0 and Redis 7, runs `alembic upgrade head`, and runs `pytest tests/test_app_integration.py -v --tb=short`
+- **`test`** — starts MySQL 8.0 and Redis 7, runs `alembic upgrade head`, runs `pytest tests/test_app_integration.py -v --tb=short --cov=app`, uploads `coverage.xml`, writes the percentage to the job summary, and updates the live coverage badge on the `badges` branch on pushes to `main`
 
 ---
 

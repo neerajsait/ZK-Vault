@@ -702,6 +702,371 @@ class FlaskAppIntegrationTests(unittest.TestCase):
         self.assertLessEqual(remaining, 121 * 60)
         self.mod.db_session.remove()
 
+    def test_06_public_routes_and_scoped_wasm_csp(self) -> None:
+        ip = "198.51.100.17"
+        client = self._new_client(ip)
+
+        for path in ("/terms", "/robots.txt", "/sitemap.xml"):
+            resp = client.get(path, environ_overrides=self._env(ip))
+            self.assertEqual(resp.status_code, 200, f"{path} returned {resp.status_code}")
+            self.assertNotIn("'wasm-unsafe-eval'", resp.headers.get("Content-Security-Policy", ""))
+
+        signup_resp = client.get("/signup", environ_overrides=self._env(ip))
+        self.assertEqual(signup_resp.status_code, 200)
+        self.assertNotIn("'wasm-unsafe-eval'", signup_resp.headers.get("Content-Security-Policy", ""))
+
+        login_email_resp = client.get("/login", environ_overrides=self._env(ip))
+        self.assertEqual(login_email_resp.status_code, 200)
+        self.assertNotIn("'wasm-unsafe-eval'", login_email_resp.headers.get("Content-Security-Policy", ""))
+
+        # Simulate password step session flag to confirm WASM CSP unlocks only there.
+        with client.session_transaction() as sess:
+            sess["login_step"] = "password"
+        login_pw_resp = client.get("/login", environ_overrides=self._env(ip))
+        self.assertEqual(login_pw_resp.status_code, 200)
+        self.assertIn("'wasm-unsafe-eval'", login_pw_resp.headers.get("Content-Security-Policy", ""))
+
+        # Authenticated convenience redirects.
+        client_v, _csrf, _email, _uid, _k1, _v = self._signup_account(ip)
+        for path in ("/home", "/secret/home", "/change_password"):
+            r = client_v.get(path, follow_redirects=False, environ_overrides=self._env(ip))
+            self.assertEqual(r.status_code, 302)
+            self.assertIn("/vault", r.headers.get("Location", ""))
+
+        vault_resp = client_v.get("/vault", environ_overrides=self._env(ip))
+        self.assertEqual(vault_resp.status_code, 200)
+        self.assertIn("'wasm-unsafe-eval'", vault_resp.headers.get("Content-Security-Policy", ""))
+
+    def test_07_record_validation_file_download_and_decoy_cleanup(self) -> None:
+        ip = "198.51.100.18"
+        client, csrf, email, uid, key1, verifier = self._signup_account(ip)
+        ajax_headers = {"X-CSRFToken": csrf, "X-Requested-With": "XMLHttpRequest"}
+
+        # Validation errors on create / missing IDs on update & delete.
+        for bad_body in ({}, {"ciphertext": 12345}, {"ciphertext": "x" * (self.mod.MAX_SINGLE_RECORD_BYTES + 1)}):
+            r = client.post("/api/records", json=bad_body, headers=ajax_headers, environ_overrides=self._env(ip))
+            self.assertEqual(r.status_code, 400)
+        self.assertEqual(
+            client.put("/api/records/missing123", json={"ciphertext": "abc"}, headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            404,
+        )
+        self.assertEqual(
+            client.delete("/api/records/missing123", headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            404,
+        )
+
+        # Create real record and verify file download returns its ciphertext.
+        rec_id = _gen_record_id()
+        ct1 = _encrypt_record_v1(key1, rec_id, "Doc", "With file")
+        self.assertEqual(
+            client.post("/api/records", json={"id": rec_id, "ciphertext": ct1}, headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            201,
+        )
+        dl_real = client.get(f"/api/records/{rec_id}/file/0", headers=ajax_headers, environ_overrides=self._env(ip))
+        self.assertEqual(dl_real.status_code, 200)
+        self.assertEqual(dl_real.get_json()["ciphertext"], ct1)
+
+        # Enter decoy mode via logout + login OTP + wrong password.
+        client.get("/logout", environ_overrides=self._env(ip))
+        csrf = _extract_csrf(client.get("/login", environ_overrides=self._env(ip)).get_data(as_text=True))
+        client.post("/send_login_otp", data={"email": email, "csrf_token": csrf}, environ_overrides=self._env(ip))
+        login_otp = json.loads(self.redis.get(f"login_otp:{email}"))["code"]
+        resp = client.post(
+            "/verify_login",
+            data={"email": email, "otp": login_otp, "csrf_token": csrf},
+            follow_redirects=True,
+            environ_overrides=self._env(ip),
+        )
+        csrf = _extract_csrf(resp.get_data(as_text=True))
+        ajax_headers = {"X-CSRFToken": csrf, "X-Requested-With": "XMLHttpRequest"}
+
+        wrong_verifier = _b64e(secrets.token_bytes(32))
+        self.assertEqual(
+            client.post("/unlock", data={"verifier": wrong_verifier}, headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            200,
+        )
+        with client.session_transaction() as sess:
+            vsid = sess.get("vault_session_id")
+        self.assertIsNotNone(self.redis.get(f"decoy_records:{vsid}"))
+
+        # File download blocks real IDs (404) and serves only decoy ciphertext for decoy IDs.
+        self.assertEqual(
+            client.get(f"/api/records/{rec_id}/file/0", headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            404,
+        )
+        decoy_recs = client.get("/api/records", headers=ajax_headers, environ_overrides=self._env(ip)).get_json()
+        dl_decoy = client.get(f"/api/records/{decoy_recs[0]['id']}/file/0", headers=ajax_headers, environ_overrides=self._env(ip))
+        self.assertEqual(dl_decoy.status_code, 200)
+        self.assertEqual(dl_decoy.get_json()["ciphertext"], decoy_recs[0]["ciphertext"])
+        self.assertNotEqual(dl_decoy.get_json()["ciphertext"], ct1)
+
+        # Logout must clear decoy Redis state.
+        client.get("/logout", environ_overrides=self._env(ip))
+        self.assertIsNone(self.redis.get(f"decoy_records:{vsid}"))
+
+        # Re-login and delete real record, verifying quota counters return to 0.
+        for key in self.redis.scan_iter(f"*{email}*"):
+            if key.startswith("LIMITS:"):
+                self.redis.delete(key)
+        csrf = _extract_csrf(client.get("/login", environ_overrides=self._env(ip)).get_data(as_text=True))
+        client.post("/send_login_otp", data={"email": email, "csrf_token": csrf}, environ_overrides=self._env(ip))
+        login_otp2 = json.loads(self.redis.get(f"login_otp:{email}"))["code"]
+        resp = client.post(
+            "/verify_login",
+            data={"email": email, "otp": login_otp2, "csrf_token": csrf},
+            follow_redirects=True,
+            environ_overrides=self._env(ip),
+        )
+        csrf = _extract_csrf(resp.get_data(as_text=True))
+        ajax_headers = {"X-CSRFToken": csrf, "X-Requested-With": "XMLHttpRequest"}
+        self.assertEqual(
+            client.post("/unlock", data={"verifier": verifier}, headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            200,
+        )
+        self.assertEqual(
+            client.delete(f"/api/records/{rec_id}", headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            200,
+        )
+        quota = client.get("/api/user_quota", headers=ajax_headers, environ_overrides=self._env(ip)).get_json()
+        self.assertEqual(quota["record_count"], 0)
+        self.assertEqual(quota["storage_bytes"], 0)
+
+    def test_08_secret_routes_validation_lockout_and_used_reauth_otp(self) -> None:
+        ip = "198.51.100.19"
+        client, csrf, _email, uid, key1, _verifier = self._signup_account(ip)
+        ajax_headers = {"X-CSRFToken": csrf, "X-Requested-With": "XMLHttpRequest"}
+
+        sec_salt = _b64d(client.get("/secret/setup", headers=ajax_headers, environ_overrides=self._env(ip)).get_json()["salt"])
+        secret_code = _gen_secret_code()
+        key2 = _derive_key(secret_code, sec_salt)
+        secret_key = _hkdf_derive(key1 + key2, b"secret-vault-key")
+        secret_verifier = _b64e(_hkdf_derive(key1 + key2, b"secret-vault-verifier"))
+        self.assertEqual(
+            client.post("/secret/setup", data={"secret_verifier": secret_verifier}, headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            200,
+        )
+
+        # Salt endpoint works once unlocked.
+        salt_get = client.get("/api/secret/get_salt", headers=ajax_headers, environ_overrides=self._env(ip))
+        self.assertEqual(salt_get.status_code, 200)
+        self.assertEqual(salt_get.get_json()["secret_salt"], _b64e(sec_salt))
+
+        # Secret CRUD edge cases: duplicate 409, bad ciphertext 400, missing 404, real delete 200.
+        sec_id = _gen_record_id()
+        sec_ct = _encrypt_record_v1(secret_key, sec_id, "Sec", "Data")
+        self.assertEqual(
+            client.post("/api/secret/records", json={"id": sec_id, "ciphertext": sec_ct}, headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            201,
+        )
+        self.assertEqual(
+            client.post("/api/secret/records", json={"id": sec_id, "ciphertext": sec_ct}, headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            409,
+        )
+        self.assertEqual(
+            client.put(f"/api/secret/records/{sec_id}", json={"ciphertext": 999}, headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            400,
+        )
+        self.assertEqual(
+            client.put("/api/secret/records/missing123", json={"ciphertext": sec_ct}, headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            404,
+        )
+        self.assertEqual(
+            client.delete("/api/secret/records/missing123", headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            404,
+        )
+        self.assertEqual(
+            client.delete(f"/api/secret/records/{sec_id}", headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            200,
+        )
+
+        # Wrong secret verifier increments counter (400); right verifier resets it (200).
+        wrong_sec_v = _b64e(secrets.token_bytes(32))
+        bad_unlock = client.post("/secret/unlock", data={"secret_verifier": wrong_sec_v}, headers=ajax_headers, environ_overrides=self._env(ip))
+        self.assertEqual(bad_unlock.status_code, 400)
+        user = self.mod.db_session.query(self.mod.User).filter_by(id=uid).first()
+        self.assertEqual(user.secret_failed_attempts, 1)
+        self.mod.db_session.remove()
+
+        good_unlock = client.post("/secret/unlock", data={"secret_verifier": secret_verifier}, headers=ajax_headers, environ_overrides=self._env(ip))
+        self.assertEqual(good_unlock.status_code, 200)
+        user = self.mod.db_session.query(self.mod.User).filter_by(id=uid).first()
+        self.assertEqual(user.secret_failed_attempts, 0)
+        self.mod.db_session.remove()
+
+        # Used re-auth OTP must be rejected without incrementing attempts.
+        self.redis.setex(f"secret_reauth_otp:{uid}", 600, json.dumps({"code": "112233", "used": True}))
+        self.redis.set(f"secret_reauth_attempts:{uid}", 0, ex=600)
+        used_resp = client.post(
+            "/secret/reauth/verify",
+            data={"otp": "112233", "csrf_token": csrf},
+            follow_redirects=False,
+            environ_overrides=self._env(ip),
+        )
+        self.assertEqual(used_resp.status_code, 302)
+        self.assertEqual(self.redis.get(f"secret_reauth_attempts:{uid}"), "0")
+
+    def test_09_change_password_and_delete_account_edge_cases(self) -> None:
+        ip = "198.51.100.20"
+        client, csrf, _email, uid, key1, verifier = self._signup_account(ip)
+        ajax_headers = {"X-CSRFToken": csrf, "X-Requested-With": "XMLHttpRequest"}
+
+        # Set up a secret vault and one normal record.
+        sec_salt = _b64d(client.get("/secret/setup", headers=ajax_headers, environ_overrides=self._env(ip)).get_json()["salt"])
+        secret_code = _gen_secret_code()
+        key2 = _derive_key(secret_code, sec_salt)
+        secret_verifier = _b64e(_hkdf_derive(key1 + key2, b"secret-vault-verifier"))
+        self.assertEqual(
+            client.post("/secret/setup", data={"secret_verifier": secret_verifier}, headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            200,
+        )
+        rec_id = _gen_record_id()
+        ct1 = _encrypt_record_v1(key1, rec_id, "Keep", "Me")
+        self.assertEqual(
+            client.post("/api/records", json={"id": rec_id, "ciphertext": ct1}, headers=ajax_headers, environ_overrides=self._env(ip)).status_code,
+            201,
+        )
+
+        new_salt_b64 = _b64e(secrets.token_bytes(16))
+        new_verifier = _b64e(secrets.token_bytes(32))
+        wrong_verifier = _b64e(secrets.token_bytes(32))
+
+        # Wrong old_verifier -> 401.
+        self.assertEqual(
+            client.post(
+                "/api/change_password",
+                json={"old_verifier": wrong_verifier, "new_salt": new_salt_b64, "new_verifier": new_verifier, "records": [{"id": rec_id, "ciphertext": ct1}]},
+                headers=ajax_headers,
+                environ_overrides=self._env(ip),
+            ).status_code,
+            401,
+        )
+        # Missing secret fields when secret vault exists -> 400.
+        self.assertEqual(
+            client.post(
+                "/api/change_password",
+                json={"old_verifier": verifier, "new_salt": new_salt_b64, "new_verifier": new_verifier, "records": [{"id": rec_id, "ciphertext": ct1}]},
+                headers=ajax_headers,
+                environ_overrides=self._env(ip),
+            ).status_code,
+            400,
+        )
+        # Record set mismatch -> 409.
+        self.assertEqual(
+            client.post(
+                "/api/change_password",
+                json={
+                    "old_verifier": verifier,
+                    "new_salt": new_salt_b64,
+                    "new_verifier": new_verifier,
+                    "old_secret_verifier": secret_verifier,
+                    "new_secret_salt": new_salt_b64,
+                    "new_secret_verifier": new_verifier,
+                    "records": [],
+                    "secret_records": [],
+                },
+                headers=ajax_headers,
+                environ_overrides=self._env(ip),
+            ).status_code,
+            409,
+        )
+        # Oversized record -> 400.
+        self.assertEqual(
+            client.post(
+                "/api/change_password",
+                json={
+                    "old_verifier": verifier,
+                    "new_salt": new_salt_b64,
+                    "new_verifier": new_verifier,
+                    "old_secret_verifier": secret_verifier,
+                    "new_secret_salt": new_salt_b64,
+                    "new_secret_verifier": new_verifier,
+                    "records": [{"id": rec_id, "ciphertext": "x" * (self.mod.MAX_SINGLE_RECORD_BYTES + 1)}],
+                    "secret_records": [],
+                },
+                headers=ajax_headers,
+                environ_overrides=self._env(ip),
+            ).status_code,
+            400,
+        )
+
+        # HTML form delete_account with wrong password redirects (not JSON).
+        html_del = client.post(
+            "/delete_account",
+            data={"verifier": wrong_verifier, "csrf_token": csrf},
+            follow_redirects=False,
+            environ_overrides=self._env(ip),
+        )
+        self.assertEqual(html_del.status_code, 302)
+        self.assertIsNotNone(self.mod.db_session.query(self.mod.User).filter_by(id=uid).first())
+        self.mod.db_session.remove()
+
+        # request_logout_link emails a signed termination link and redirects.
+        self.sent_emails.clear()
+        term_req = client.post("/request_logout_link", data={"csrf_token": csrf}, follow_redirects=False, environ_overrides=self._env(ip))
+        self.assertEqual(term_req.status_code, 302)
+        self.assertTrue(any("terminate_sessions/" in body for _to, _subj, body in self.sent_emails))
+
+    def test_10_verify_signup_otp_reuse_and_unlock_guards(self) -> None:
+        ip = "198.51.100.21"
+        client = self._new_client(ip)
+        email = f"reuse_{secrets.token_hex(4)}@example.com"
+        self.created_emails.add(email)
+
+        csrf = _extract_csrf(client.get("/signup", environ_overrides=self._env(ip)).get_data(as_text=True))
+        self.assertEqual(
+            client.post("/request_signup_otp", data={"email": email, "name": "Reuse User", "csrf_token": csrf}, environ_overrides=self._env(ip)).status_code,
+            200,
+        )
+        otp_code = json.loads(self.redis.get(f"signup_otp:{email}"))["code"]
+
+        blank = client.post("/verify_signup_otp", data={"email": email, "otp": "", "csrf_token": csrf}, environ_overrides=self._env(ip))
+        self.assertEqual(blank.status_code, 200)
+        self.assertIn("required", blank.get_data(as_text=True).lower())
+
+        ok = client.post("/verify_signup_otp", data={"email": email, "otp": otp_code, "csrf_token": csrf}, follow_redirects=False, environ_overrides=self._env(ip))
+        self.assertEqual(ok.status_code, 302)
+        self.assertIn("/set_password", ok.headers.get("Location", ""))
+
+        reused = client.post("/verify_signup_otp", data={"email": email, "otp": otp_code, "csrf_token": csrf}, follow_redirects=False, environ_overrides=self._env(ip))
+        self.assertEqual(reused.status_code, 200)
+        self.assertIn("already used", reused.get_data(as_text=True).lower())
+
+        # Unlock guards on a real account: malformed 400, wrong passwords don't increment failed_attempts, cooldown 403.
+        ip_u = "198.51.100.22"
+        u_client, u_csrf, _u_email, uid, _k1, _v = self._signup_account(ip_u)
+        ajax_headers = {"X-CSRFToken": u_csrf, "X-Requested-With": "XMLHttpRequest"}
+
+        self.assertEqual(
+            u_client.post("/unlock", data={"verifier": "not-base64!"}, headers=ajax_headers, environ_overrides=self._env(ip_u)).status_code,
+            400,
+        )
+        wrong_verifier = _b64e(secrets.token_bytes(32))
+        for _ in range(2):
+            self.assertEqual(
+                u_client.post("/unlock", data={"verifier": wrong_verifier}, headers=ajax_headers, environ_overrides=self._env(ip_u)).status_code,
+                200,
+            )
+        user = self.mod.db_session.query(self.mod.User).filter_by(id=uid).first()
+        self.assertEqual(user.failed_attempts, 0)
+        self.assertIsNone(user.lock_until)
+
+        user.logout_cooldown_until = self.mod.utc_now().replace(tzinfo=None) + timedelta(minutes=60)
+        self.mod.db_session.commit()
+        self.mod.db_session.remove()
+
+        # before_request intercepts requests during logout_cooldown_until and redirects to /login.
+        cooldown_resp = u_client.post(
+            "/unlock",
+            data={"verifier": wrong_verifier},
+            headers=ajax_headers,
+            follow_redirects=False,
+            environ_overrides=self._env(ip_u),
+        )
+        self.assertEqual(cooldown_resp.status_code, 302)
+        self.assertIn("/login", cooldown_resp.headers.get("Location", ""))
+        with u_client.session_transaction() as sess:
+            self.assertFalse(sess.get("vault_unlocked"))
+
 
 if __name__ == "__main__":
     RUN_INTEGRATION = True
