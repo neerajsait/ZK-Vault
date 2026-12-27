@@ -1222,7 +1222,7 @@ def request_signup_otp():
         )
         send_email(raw_email, '[ZK Vault] Login Verification Code', body, sync=True)
         session['login_email'] = raw_email
-        flash('An account with this email already exists. A login verification code has been sent to your email.', 'success')
+        flash('A login verification code has been sent to your email.', 'success')
         session['login_step'] = 'otp'
         return redirect(url_for('login'))
 
