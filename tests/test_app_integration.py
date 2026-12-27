@@ -524,10 +524,22 @@ class FlaskAppIntegrationTests(unittest.TestCase):
             self.assertFalse(sess.get("vault_unlocked"))
             self.assertTrue(sess.get("decoy_mode"))
 
-        decoy_recs = client.get("/api/records", headers=ajax_headers, environ_overrides=self._env(ip)).get_json()
+        decoy_recs_resp = client.get("/api/records", headers=ajax_headers, environ_overrides=self._env(ip))
+        decoy_raw_body = decoy_recs_resp.get_data(as_text=True)
+        decoy_recs = decoy_recs_resp.get_json()
         self.assertTrue(len(decoy_recs) >= 1)
         self.assertTrue(all(set(r.keys()) == {"id", "ciphertext", "created_at"} for r in decoy_recs))
-        self.assertFalse(any(r["id"] == rec_id for r in decoy_recs))
+        real_ids = {rec_id, sec_id}
+        real_ciphertexts = {ct1, ct2, sec_ct1, sec_ct2}
+        self.assertFalse(any(r["id"] in real_ids for r in decoy_recs))
+        self.assertFalse(any(r["ciphertext"] in real_ciphertexts for r in decoy_recs))
+        for forbidden in real_ids | real_ciphertexts:
+            self.assertNotIn(forbidden, decoy_raw_body)
+        for r in decoy_recs:
+            with self.assertRaises(Exception):
+                _decrypt_record_v1(key1, r["id"], r["ciphertext"])
+            with self.assertRaises(Exception):
+                _decrypt_record_v1(secret_key, r["id"], r["ciphertext"])
         self.assertFalse(
             client.get("/api/user_quota", headers=ajax_headers, environ_overrides=self._env(ip)).get_json()["has_secret"]
         )
@@ -558,7 +570,8 @@ class FlaskAppIntegrationTests(unittest.TestCase):
             self.assertFalse(sess.get("decoy_mode"))
 
         real_recs = client.get("/api/records", headers=ajax_headers, environ_overrides=self._env(ip)).get_json()
-        self.assertTrue(any(r["id"] == rec_id for r in real_recs))
+        real_item = next(r for r in real_recs if r["id"] == rec_id)
+        self.assertEqual(real_item["ciphertext"], ct2)
         self.assertTrue(
             client.get("/api/user_quota", headers=ajax_headers, environ_overrides=self._env(ip)).get_json()["has_secret"]
         )
