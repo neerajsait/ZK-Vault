@@ -200,7 +200,7 @@ class LiveSmokeTests(unittest.TestCase):
         email = f"smoke_{int(time.time())}_{secrets.token_hex(3)}@example.com"
         mixed_email = f"  {email.upper()} "
         password = "SmokeTestPassword!9"
-        secret_code = "ABCDEFGH2345"
+        secret_code = "".join(secrets.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") for _ in range(12))
 
         # 1. Public pages and security headers.
         for path in ("/login", "/signup", "/terms", "/robots.txt", "/sitemap.xml"):
