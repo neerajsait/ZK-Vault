@@ -29,14 +29,18 @@
     </main>
 
     {% block scripts %}
+        <link rel="modulepreload" href="{{ url_for('static', filename='vendor/hash-wasm.js') }}" integrity="sha384-3MY1krOvXU7KKLgHzQSVVTbDctG74YcLmOPdB+zritL61B9jp8fkuzzCEZ1uRyQ0">
         <script nonce="{{ csp_nonce }}" type="importmap">
         {
             "imports": {
                 "hash-wasm": "{{ url_for('static', filename='vendor/hash-wasm.js') }}"
+            },
+            "integrity": {
+                "{{ url_for('static', filename='vendor/hash-wasm.js') }}": "sha384-3MY1krOvXU7KKLgHzQSVVTbDctG74YcLmOPdB+zritL61B9jp8fkuzzCEZ1uRyQ0"
             }
         }
         </script>
-        <script nonce="{{ csp_nonce }}" src="{{ url_for('static', filename='index.js') }}?v=4" type="module"></script>
+        <script nonce="{{ csp_nonce }}" src="{{ url_for('static', filename='index.js') }}?v=6" type="module"></script>
     {% endblock %}
 </body>
 </html>

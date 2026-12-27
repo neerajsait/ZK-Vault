@@ -13,6 +13,11 @@ const ARGON2_ITERATIONS = 3;
 const ARGON2_PARALLELISM = 1;     // hash-wasm's WASM build is single-threaded
 const ARGON2_HASH_LEN = 32;       // 256-bit key
 
+// Ciphertext envelope format: [version (1 byte)] || [iv (12 bytes)] || [AES-GCM ciphertext + 16-byte tag]
+const CIPHERTEXT_VERSION = 0x01;
+const IV_LENGTH = 12;
+const GCM_TAG_LENGTH = 16;
+
 // Labels
 const INFO_LOGIN_VERIFIER = 'login-verifier';
 const INFO_SECRET_VAULT_KEY = 'secret-vault-key';
@@ -65,6 +70,14 @@ export async function deriveKeyFromPassword(password, saltB64) {
     outputType: 'binary',
   });
   return new Uint8Array(hash);
+}
+
+/**
+ * @returns {string} 11-char URL-safe base64 record ID matching server format.
+ */
+export function generateRecordId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 /**
@@ -121,55 +134,89 @@ export async function deriveSecretVerifier(key1, key2) {
 
 // Cipher routines
 
+function buildAad(version, aadLabel = '') {
+  const labelBytes = aadLabel ? utf8(aadLabel) : new Uint8Array(0);
+  return concatBytes(new Uint8Array([version]), labelBytes);
+}
+
 async function importAesKey(rawKeyBytes) {
   return crypto.subtle.importKey('raw', rawKeyBytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+async function encryptWithVersion(rawKeyBytes, plainBytes, aadLabel = '') {
+  const key = await importAesKey(rawKeyBytes);
+  const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
+  const additionalData = buildAad(CIPHERTEXT_VERSION, aadLabel);
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData },
+    key,
+    plainBytes
+  );
+  return bytesToBase64(
+    concatBytes(new Uint8Array([CIPHERTEXT_VERSION]), iv, new Uint8Array(ciphertext))
+  );
+}
+
+async function decryptWithVersion(rawKeyBytes, base64Combined, aadLabel = '') {
+  const combined = base64ToBytes(base64Combined);
+  if (combined.length < 1 + IV_LENGTH + GCM_TAG_LENGTH) {
+    throw new Error('Ciphertext too short or corrupted.');
+  }
+  const version = combined[0];
+  if (version !== CIPHERTEXT_VERSION) {
+    throw new Error(`Unsupported ciphertext version: ${version}`);
+  }
+  const iv = combined.slice(1, 1 + IV_LENGTH);
+  const ciphertext = combined.slice(1 + IV_LENGTH);
+  const additionalData = buildAad(version, aadLabel);
+  const key = await importAesKey(rawKeyBytes);
+  const plaintext = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv, additionalData },
+    key,
+    ciphertext
+  );
+  return new Uint8Array(plaintext);
 }
 
 /**
  * @param {Uint8Array} rawKeyBytes
  * @param {string} plaintext
+ * @param {string} [aadLabel]
  * @returns {Promise<string>}
  */
-export async function encryptString(rawKeyBytes, plaintext) {
-  const key = await importAesKey(rawKeyBytes);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, utf8(plaintext));
-  return bytesToBase64(concatBytes(iv, new Uint8Array(ciphertext)));
+export async function encryptString(rawKeyBytes, plaintext, aadLabel = '') {
+  return encryptWithVersion(rawKeyBytes, utf8(plaintext), aadLabel);
 }
 
 /**
  * @param {Uint8Array} rawKeyBytes
  * @param {string} base64Combined
+ * @param {string} [aadLabel]
  * @returns {Promise<string>}
  */
-export async function decryptString(rawKeyBytes, base64Combined) {
-  const key = await importAesKey(rawKeyBytes);
-  const combined = base64ToBytes(base64Combined);
-  const iv = combined.slice(0, 12);
-  const ciphertext = combined.slice(12);
-  const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+export async function decryptString(rawKeyBytes, base64Combined, aadLabel = '') {
+  const plaintext = await decryptWithVersion(rawKeyBytes, base64Combined, aadLabel);
   return new TextDecoder().decode(plaintext);
 }
 
 /**
  * @param {Uint8Array} rawKeyBytes
  * @param {Uint8Array} fileBytes
+ * @param {string} [aadLabel]
  * @returns {Promise<string>}
  */
-export async function encryptFileBytes(rawKeyBytes, fileBytes) {
-  const key = await importAesKey(rawKeyBytes);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, fileBytes);
-  return bytesToBase64(concatBytes(iv, new Uint8Array(ciphertext)));
+export async function encryptFileBytes(rawKeyBytes, fileBytes, aadLabel = '') {
+  return encryptWithVersion(rawKeyBytes, fileBytes, aadLabel);
 }
 
-export async function decryptFileBytes(rawKeyBytes, base64Combined) {
-  const key = await importAesKey(rawKeyBytes);
-  const combined = base64ToBytes(base64Combined);
-  const iv = combined.slice(0, 12);
-  const ciphertext = combined.slice(12);
-  const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
-  return new Uint8Array(plaintext);
+/**
+ * @param {Uint8Array} rawKeyBytes
+ * @param {string} base64Combined
+ * @param {string} [aadLabel]
+ * @returns {Promise<Uint8Array>}
+ */
+export async function decryptFileBytes(rawKeyBytes, base64Combined, aadLabel = '') {
+  return decryptWithVersion(rawKeyBytes, base64Combined, aadLabel);
 }
 
 // Record helpers
@@ -177,33 +224,43 @@ export async function decryptFileBytes(rawKeyBytes, base64Combined) {
 /**
  * @param {Uint8Array} rawKeyBytes
  * @param {{title?: string, notes?: string, files?: Array<{filename: string, mime_type: string, bytes: Uint8Array}>}} record
- * @returns {Promise<string>} base64 ciphertext ready to POST as { ciphertext }
+ * @param {string} recordId
+ * @returns {Promise<string>} base64 versioned AES-GCM ciphertext bound to recordId
  */
-export async function encryptRecord(rawKeyBytes, record) {
-  const files = await Promise.all((record.files || []).map(async (f) => {
+export async function encryptRecord(rawKeyBytes, record, recordId) {
+  if (!recordId || typeof recordId !== 'string') {
+    throw new Error('recordId is required for encryption.');
+  }
+  const files = await Promise.all((record.files || []).map(async (f, idx) => {
     const rawBytes = f.bytes || f.decryptedBytes || new Uint8Array(0);
     return {
       filename: f.filename,
       mime_type: f.mime_type,
       size: rawBytes.length,
-      data: await encryptFileBytes(rawKeyBytes, rawBytes),
+      data: await encryptFileBytes(rawKeyBytes, rawBytes, `file:${recordId}:${idx}`),
     };
   }));
   const payload = JSON.stringify({ title: record.title || '', notes: record.notes || '', files });
-  return encryptString(rawKeyBytes, payload);
+  return encryptString(rawKeyBytes, payload, `record:${recordId}`);
 }
 
 /**
+ * @param {Uint8Array} rawKeyBytes
+ * @param {string} base64Ciphertext
+ * @param {string} recordId
  * @returns {Promise<{title: string, notes: string, files: Array<{filename: string, mime_type: string, size: number, decryptedBytes: Uint8Array}>}>}
  */
-export async function decryptRecord(rawKeyBytes, base64Ciphertext) {
-  const json = await decryptString(rawKeyBytes, base64Ciphertext);
+export async function decryptRecord(rawKeyBytes, base64Ciphertext, recordId) {
+  if (!recordId || typeof recordId !== 'string') {
+    throw new Error('recordId is required for decryption.');
+  }
+  const json = await decryptString(rawKeyBytes, base64Ciphertext, `record:${recordId}`);
   const data = JSON.parse(json);
-  const files = await Promise.all((data.files || []).map(async (f) => ({
+  const files = await Promise.all((data.files || []).map(async (f, idx) => ({
     filename: f.filename,
     mime_type: f.mime_type,
     size: f.size,
-    decryptedBytes: await decryptFileBytes(rawKeyBytes, f.data),
+    decryptedBytes: await decryptFileBytes(rawKeyBytes, f.data, `file:${recordId}:${idx}`),
   })));
   return { title: data.title || '', notes: data.notes || '', files };
 }

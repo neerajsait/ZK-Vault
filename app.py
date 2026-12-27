@@ -5,7 +5,7 @@ import base64
 import json
 import logging
 import ipaddress
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hmac
 import hashlib
 
@@ -23,9 +23,10 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from dotenv import load_dotenv
 from sqlalchemy import (
     create_engine, Column, String, Integer, DateTime, Text,
-    Boolean, ForeignKey, func, text
+    Boolean, ForeignKey, func, URL
 )
 from sqlalchemy.dialects.mysql import LONGTEXT
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker, scoped_session, relationship, DeclarativeBase
 import uuid
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -114,17 +115,19 @@ def set_csp_nonce():
 # CSP is applied dynamically via add_csp_headers() to include per-request nonces.
 # Talisman's content_security_policy is set to False so it doesn't emit its own
 # (nonce-less) CSP header that would conflict.
-_force_https = os.getenv('FORCE_HTTPS', 'false').lower() in ('true', '1', 'yes')
 Talisman(
     app,
     content_security_policy=False,
     force_https=_force_https,
-    strict_transport_security=True,
+    strict_transport_security=_force_https,
     strict_transport_security_max_age=31536000,
     frame_options='DENY',
     x_content_type_options='nosniff',
     referrer_policy='strict-origin-when-cross-origin',
-    permissions_policy={'geolocation': "'self'"}
+    permissions_policy={'geolocation': "'self'"},
+    session_cookie_secure=_force_https,
+    session_cookie_http_only=True,
+    session_cookie_samesite='Strict',
 )
 
 @app.after_request
@@ -199,15 +202,34 @@ redis_client = app.config['SESSION_REDIS']
 
 # ----------------------------------------------------------------------
 # Database
+db_url = URL.create(
+    "mysql+pymysql",
+    username=os.getenv('MYSQL_USER'),
+    password=os.getenv('MYSQL_PASSWORD'),
+    host=os.getenv('MYSQL_HOST'),
+    port=int(os.getenv('MYSQL_PORT')) if os.getenv('MYSQL_PORT') else None,
+    database=os.getenv('MYSQL_DB'),
+)
 engine = create_engine(
-    f"mysql+pymysql://{os.getenv('MYSQL_USER')}:{os.getenv('MYSQL_PASSWORD')}"
-    f"@{os.getenv('MYSQL_HOST')}/{os.getenv('MYSQL_DB')}",
+    db_url,
     pool_recycle=3600,
-    pool_pre_ping=True
+    pool_pre_ping=True,
 )
 class Base(DeclarativeBase):
     pass
 db_session = scoped_session(sessionmaker(bind=engine))
+
+def utc_now() -> datetime:
+    """Return the current timezone-aware UTC datetime."""
+    return datetime.now(timezone.utc)
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    """Interpret naive DB datetimes (MySQL DATETIME) as UTC; normalize aware ones to UTC."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 # ----------------------------------------------------------------------
 # Email encryption (server-side; email is not user-controlled plaintext,
@@ -281,8 +303,8 @@ class User(Base):
     secret_reauthentication_required = Column(Boolean, default=False)
     logout_cooldown_until = Column(DateTime, nullable=True)
     last_remote_logout = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, server_default=func.now())
-    updated_at = Column(DateTime, onupdate=func.now())
+    created_at = Column(DateTime, default=lambda: utc_now().replace(tzinfo=None))
+    updated_at = Column(DateTime, onupdate=lambda: utc_now().replace(tzinfo=None))
 
     normal_records = relationship("NormalRecord", back_populates="user", cascade="all, delete-orphan")
     secret_records = relationship("SecretRecord", back_populates="user", cascade="all, delete-orphan")
@@ -294,8 +316,8 @@ class NormalRecord(Base):
     user_id = Column(String(36), ForeignKey('users.id'), nullable=False)
     encrypted_payload = Column(LONGTEXT, nullable=False)   # AES-GCM, client-encrypted
     size = Column(Integer, nullable=False, default=0)  # ciphertext byte length, for quota
-    created_at = Column(DateTime, server_default=func.now())
-    updated_at = Column(DateTime, onupdate=func.now())
+    created_at = Column(DateTime, default=lambda: utc_now().replace(tzinfo=None))
+    updated_at = Column(DateTime, onupdate=lambda: utc_now().replace(tzinfo=None))
     user = relationship("User", back_populates="normal_records")
 
 
@@ -305,22 +327,13 @@ class SecretRecord(Base):
     user_id = Column(String(36), ForeignKey('users.id'), nullable=False)
     encrypted_payload = Column(LONGTEXT, nullable=False)
     size = Column(Integer, nullable=False, default=0)
-    created_at = Column(DateTime, server_default=func.now())
-    updated_at = Column(DateTime, onupdate=func.now())
+    created_at = Column(DateTime, default=lambda: utc_now().replace(tzinfo=None))
+    updated_at = Column(DateTime, onupdate=lambda: utc_now().replace(tzinfo=None))
     user = relationship("User", back_populates="secret_records")
 
 
-Base.metadata.create_all(engine)
-
-# Migration: alter columns to LONGTEXT if they exist with an older TEXT type
-with engine.connect() as connection:
-    try:
-        connection.execute(text("ALTER TABLE normal_records MODIFY encrypted_payload LONGTEXT"))
-        connection.execute(text("ALTER TABLE secret_records MODIFY encrypted_payload LONGTEXT"))
-        connection.commit()
-        logger.info("Database migration: Altered record payload columns to LONGTEXT successfully.")
-    except Exception as e:
-        logger.warning(f"Database migration note: Alter to LONGTEXT skipped or already done: {e}")
+# Schema creation and migrations are managed via Alembic (see alembic.ini and migrations/).
+# Run `alembic upgrade head` before starting Gunicorn workers.
 
 # ----------------------------------------------------------------------
 # Verifier hashing
@@ -457,8 +470,19 @@ def send_email(to, subject, body, sync=False) -> bool:
         logger.error(f"Failed to send email to {_mask_email(to)} -- subject: {subject} -- error: {e}", exc_info=True)
         return False
 
+RECORD_ID_PATTERN = re.compile(r'^[A-Za-z0-9_-]{8,12}$')
+
 def generate_record_id():
     return secrets.token_urlsafe(8)
+
+def _resolve_record_id(data: dict):
+    """Validate optional client-supplied record ID (for AES-GCM AAD binding) or generate one."""
+    raw_id = data.get('id')
+    if raw_id is None:
+        return generate_record_id(), None
+    if not isinstance(raw_id, str) or not RECORD_ID_PATTERN.match(raw_id):
+        return None, (jsonify(error='Invalid record id'), 400)
+    return raw_id, None
 
 def safe_decrypt_email(enc_b64, fallback="[redacted]"):
     try:
@@ -600,7 +624,7 @@ class RedisOTP:
         try:
             key = self._get_key(prefix, email)
             redis_client.setex(key, self.OTP_TTL, json.dumps({'code': str(code), 'used': False}))
-            redis_client.setex(self._get_attempts_key(prefix, email), self.ATTEMPTS_TTL, 0)
+            redis_client.set(self._get_attempts_key(prefix, email), 0, ex=self.ATTEMPTS_TTL, nx=True)
         except RedisError as e:
             logger.error(f"Redis set_otp failed: {e}")
             raise RuntimeError("OTP service temporarily unavailable") from e
@@ -629,9 +653,11 @@ class RedisOTP:
         attempts_key = self._get_attempts_key(prefix, email)
         try:
             attempts = redis_client.incr(attempts_key)
+            if attempts == 1:
+                redis_client.expire(attempts_key, self.ATTEMPTS_TTL)
             if attempts > 5:
-                self.delete_otp(email, prefix)
-                return False, "Too many attempts. Please request a new OTP."
+                redis_client.delete(self._get_key(prefix, email))
+                return False, "Too many attempts. Please try again later."
             if not hmac.compare_digest(data['code'], str(code)):
                 return False, f"Invalid OTP. {5 - attempts} attempts remaining."
             data['used'] = True
@@ -718,7 +744,7 @@ def send_login_alert(user, logout_link):
         "Request Details:\n"
         "- Event: Account Login\n"
         f"- Location: {loc} (IP: {ip})\n"
-        f"- Time: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        f"- Time: {utc_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
         "If this wasn't you, terminate all sessions immediately:\n"
         f"{logout_link}\n\n"
         "— ZK Vault Team"
@@ -728,7 +754,7 @@ def send_login_alert(user, logout_link):
 def send_unified_logout_email(user, session_id, ip_address):
     email = safe_decrypt_email(user.encrypted_email)
     loc = get_ip_location(ip_address)
-    now_str = datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')
+    now_str = utc_now().strftime('%Y-%m-%d %H:%M:%S')
 
     log_entries = get_activity_log(session_id) if session_id else []
 
@@ -765,7 +791,7 @@ def send_session_terminated_alert(user, cooldown_minutes):
         "Request Details:\n"
         "- Event: Session Termination\n"
         f"- Location: {loc} (IP: {ip})\n"
-        f"- Time: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        f"- Time: {utc_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
         "— ZK Vault Team"
     )
     send_email(email, "[ZK Vault] Security Alert: Sessions Terminated", body)
@@ -779,7 +805,7 @@ def send_account_deletion_alert(email):
         "Request Details:\n"
         "- Event: Account Deletion\n"
         f"- Location: {loc} (IP: {ip})\n"
-        f"- Time: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        f"- Time: {utc_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
         "— ZK Vault Team"
     )
     send_email(email, "[ZK Vault] Account Deletion Confirmation", body)
@@ -794,7 +820,7 @@ def send_password_changed_alert(user):
         "Request Details:\n"
         "- Event: Password Update\n"
         f"- Location: {loc} (IP: {ip})\n"
-        f"- Time: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        f"- Time: {utc_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
         "Didn't make this change? Please contact security immediately.\n\n"
         "— ZK Vault Team"
     )
@@ -816,6 +842,97 @@ def send_vault_lockout_alert(user, permanent=False):
     )
     send_email(email, subject, body)
 
+def send_decoy_mode_alert(user):
+    """Alert the real owner when a wrong master password enters decoy mode (throttled)."""
+    alert_key = f"{DECOY_ALERT_PREFIX}{user.id}"
+    try:
+        if not redis_client.set(alert_key, "1", ex=DECOY_ALERT_TTL, nx=True):
+            return
+    except RedisError as e:
+        logger.warning(f"Decoy alert throttle check failed: {e}")
+    email = safe_decrypt_email(user.encrypted_email)
+    ip = request.remote_addr
+    loc = get_ip_location(ip)
+    body = (
+        "Hi,\n\n"
+        "A wrong master password was entered on your ZK Vault account after OTP verification.\n"
+        "The session was placed into decoy mode; your real vault data was not exposed or modified.\n\n"
+        "Request Details:\n"
+        "- Event: Invalid Vault Unlock (Decoy Mode Triggered)\n"
+        f"- Location: {loc} (IP: {ip})\n"
+        f"- Time: {utc_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        "If this wasn't you, your email OTP may be compromised — secure your email and review active sessions immediately.\n\n"
+        "— ZK Vault Team"
+    )
+    send_email(email, "[ZK Vault] Security Alert: Decoy Vault Triggered", body)
+
+# ----------------------------------------------------------------------
+# Decoy vault helpers (Redis-only; never touches real DB records)
+
+DECOY_RECORDS_PREFIX = "decoy_records:"
+DECOY_ALERT_PREFIX = "decoy_alert_sent:"
+DECOY_TTL = 28800           # 8 hours (matches PERMANENT_SESSION_LIFETIME)
+DECOY_ALERT_TTL = 300       # 5 minutes between alert emails per user
+DECOY_MAX_RECORDS = 50
+DECOY_MAX_RECORD_BYTES = 128 * 1024  # 128 KB cap per decoy entry to protect Redis RAM
+DECOY_SEED_COUNT = 5
+
+def _decoy_key(vsid: str | None) -> str:
+    return f"{DECOY_RECORDS_PREFIX}{vsid}"
+
+def _seed_decoy_records() -> list[dict]:
+    now = utc_now()
+    seeded = []
+    for idx in range(DECOY_SEED_COUNT):
+        blob_len = 160 + secrets.randbelow(260)
+        fake_blob = base64.b64encode(bytes([0x01]) + secrets.token_bytes(blob_len)).decode('ascii')
+        ts = (now - timedelta(days=idx * 6 + 2)).isoformat()
+        seeded.append({
+            'id': generate_record_id(),
+            'ciphertext': fake_blob,
+            'size': len(fake_blob.encode('utf-8')),
+            'created_at': ts,
+        })
+    return seeded
+
+def _get_or_init_decoy_records(vsid: str | None) -> list[dict]:
+    if not vsid:
+        return []
+    key = _decoy_key(vsid)
+    try:
+        raw = redis_client.get(key)
+        if raw:
+            data = json.loads(raw)
+            if isinstance(data, list):
+                return data
+        records = _seed_decoy_records()
+        redis_client.setex(key, DECOY_TTL, json.dumps(records))
+        return records
+    except (RedisError, ValueError) as e:
+        logger.error(f"Failed to read/seed decoy records: {e}")
+        return []
+
+def _save_decoy_records(vsid: str | None, records: list[dict]) -> bool:
+    if not vsid:
+        return False
+    try:
+        redis_client.setex(_decoy_key(vsid), DECOY_TTL, json.dumps(records))
+        return True
+    except RedisError as e:
+        logger.error(f"Failed to save decoy records: {e}")
+        return False
+
+def _clear_decoy_records(vsid: str | None) -> None:
+    if not vsid:
+        return
+    try:
+        redis_client.delete(_decoy_key(vsid))
+    except RedisError:
+        pass
+
+def _is_decoy_session() -> bool:
+    return bool(session.get('decoy_mode')) and not bool(session.get('vault_unlocked'))
+
 # ----------------------------------------------------------------------
 # Lockout logic
 #
@@ -825,22 +942,23 @@ def send_vault_lockout_alert(user, permanent=False):
 # which releases the row lock.
 
 def apply_vault_lockout(user):
-    if user.lock_until and user.lock_until <= datetime.utcnow():
+    now = utc_now()
+    if user.lock_until and _as_utc(user.lock_until) <= now:
         user.failed_attempts = 0
         user.lock_until = None
 
     user.failed_attempts += 1
     if user.failed_attempts == 2:
-        user.lock_until = datetime.utcnow() + timedelta(minutes=30)
+        user.lock_until = now + timedelta(minutes=30)
         send_vault_lockout_alert(user)
     elif user.failed_attempts == 3:
-        user.lock_until = datetime.utcnow() + timedelta(hours=24)
+        user.lock_until = now + timedelta(hours=24)
         send_vault_lockout_alert(user)
     elif user.failed_attempts == 4:
-        user.lock_until = datetime.utcnow() + timedelta(days=7)
+        user.lock_until = now + timedelta(days=7)
         send_vault_lockout_alert(user)
     elif user.failed_attempts >= 5:
-        user.lock_until = datetime.utcnow() + timedelta(days=365)
+        user.lock_until = now + timedelta(days=365)
         send_vault_lockout_alert(user, permanent=True)
         db_session.commit()
         session.clear()
@@ -851,17 +969,18 @@ def apply_vault_lockout(user):
     return True
 
 def apply_secret_lockout(user):
-    if user.secret_lock_until and user.secret_lock_until <= datetime.utcnow():
+    now = utc_now()
+    if user.secret_lock_until and _as_utc(user.secret_lock_until) <= now:
         user.secret_failed_attempts = 0
         user.secret_lock_until = None
 
     user.secret_failed_attempts += 1
     if user.secret_failed_attempts == 2:
-        user.secret_lock_until = datetime.utcnow() + timedelta(minutes=30)
+        user.secret_lock_until = now + timedelta(minutes=30)
     elif user.secret_failed_attempts == 3:
-        user.secret_lock_until = datetime.utcnow() + timedelta(hours=24)
+        user.secret_lock_until = now + timedelta(hours=24)
     elif user.secret_failed_attempts == 4:
-        user.secret_lock_until = datetime.utcnow() + timedelta(days=7)
+        user.secret_lock_until = now + timedelta(days=7)
     elif user.secret_failed_attempts >= 5:
         user.secret_reauthentication_required = True
         user.secret_lock_until = None
@@ -883,7 +1002,7 @@ def log_activity(session_id, action, details=""):
         if not session_id:
             return
         key = f"{ACTIVITY_LOG_PREFIX}{session_id}"
-        ts = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        ts = utc_now().strftime("%Y-%m-%d %H:%M:%S")
         entry = f"[{ts}] {action}" + (f" -- {details}" if details else "")
         redis_client.rpush(key, entry)
         redis_client.expire(key, ACTIVITY_LOG_TTL)
@@ -930,7 +1049,7 @@ def before_request():
         flash('User not found.', 'danger')
         return redirect(url_for('login'))
 
-    if user.logout_cooldown_until and user.logout_cooldown_until > datetime.utcnow():
+    if user.logout_cooldown_until and _as_utc(user.logout_cooldown_until) > utc_now():
         if request.endpoint not in ['logout', 'terminate_sessions', 'request_logout_link']:
             flash('Account temporarily locked for security.', 'danger')
             return redirect(url_for('login'))
@@ -940,11 +1059,12 @@ def before_request():
         'secret_reauth', 'secret_reauth_verify', 'home', 'secret_home',
         'api_list_records', 'api_create_record', 'api_update_record',
         'api_delete_record', 'api_list_secret_records', 'api_create_secret_record',
-        'api_delete_secret_record',
+        'api_update_secret_record', 'api_delete_secret_record',
         'api_change_password',
         'api_download_file',
         'api_get_secret_salt',
         'api_user_quota',
+        'delete_account',
     ]
     if request.endpoint not in unlocked_endpoints:
         if not session.get('vault_unlocked'):
@@ -1065,13 +1185,12 @@ def login():
         user = db_session.query(User).filter_by(email_index=make_email_index(email)).first()
         if user:
             salt = user.salt
-    after_signup = session.get('after_signup', False)
-    return render_template('login.html', step=step, email=email, salt=salt, after_signup=after_signup)
+    return render_template('login.html', step=step, email=email, salt=salt)
 
 @app.route('/send_login_otp', methods=['POST'])
 @limiter.limit("3 per minute")
-@limiter.limit("1 per 30 seconds", key_func=lambda: request.form.get('email', ''))
-@limiter.limit("8 per hour", key_func=lambda: request.form.get('email', ''))
+@limiter.limit("1 per 30 seconds", key_func=lambda: (request.form.get('email') or '').strip().lower())
+@limiter.limit("8 per hour", key_func=lambda: (request.form.get('email') or '').strip().lower())
 def send_login_otp():
     raw_email = request.form.get('email')
     try:
@@ -1084,7 +1203,7 @@ def send_login_otp():
     email = raw_email.strip().lower()
     user = db_session.query(User).filter_by(email_index=make_email_index(email)).first()
 
-    if user and not (user.logout_cooldown_until and user.logout_cooldown_until > datetime.utcnow()):
+    if user and not (user.logout_cooldown_until and _as_utc(user.logout_cooldown_until) > utc_now()):
         code_str = f"{secrets.randbelow(1000000):06d}"
         login_otp.set_otp(email, code_str, prefix=RedisOTP.LOGIN_PREFIX)
         ip = request.remote_addr
@@ -1095,7 +1214,7 @@ def send_login_otp():
             "Request Details:\n"
             "- Event: Account Authentication\n"
             f"- Location: {loc} (IP: {ip})\n"
-            f"- Time: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            f"- Time: {utc_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
             "Didn't request this code? Please secure your account immediately.\n\n"
             "— ZK Vault Team"
         )
@@ -1129,7 +1248,7 @@ def verify_login():
         return redirect(url_for('login'))
 
     user = db_session.query(User).filter_by(email_index=make_email_index(email)).first()
-    if not user or (user.logout_cooldown_until and user.logout_cooldown_until > datetime.utcnow()):
+    if not user or (user.logout_cooldown_until and _as_utc(user.logout_cooldown_until) > utc_now()):
         flash('Invalid email or OTP.', 'danger')
         session['login_step'] = 'otp'
         return redirect(url_for('login'))
@@ -1140,7 +1259,6 @@ def verify_login():
         session['login_step'] = 'otp'
         return redirect(url_for('login'))
 
-    after_signup = session.get('after_signup', False)
     # Session fixation protection
     old_sid = session.sid if hasattr(session, 'sid') else None
     if old_sid:
@@ -1152,8 +1270,6 @@ def verify_login():
     session['vault_unlocked'] = False
     session['vault_session_id'] = str(uuid.uuid4())
     session['login_email'] = email
-    if after_signup:
-        session['after_signup'] = True
 
     new_sid = session.sid if hasattr(session, 'sid') else None
     if new_sid:
@@ -1193,7 +1309,9 @@ def signup():
     return render_template('signup.html')
 
 @app.route('/request_signup_otp', methods=['POST'])
-@limiter.limit("5 per minute")
+@limiter.limit("3 per minute")
+@limiter.limit("1 per 30 seconds", key_func=lambda: (request.form.get('email') or '').strip().lower())
+@limiter.limit("8 per hour", key_func=lambda: (request.form.get('email') or '').strip().lower())
 def request_signup_otp():
     raw_email = request.form.get('email', '').strip().lower()
     name = request.form.get('name', '').strip()
@@ -1206,41 +1324,42 @@ def request_signup_otp():
 
     user_exists = bool(db_session.query(User).filter_by(email_index=make_email_index(raw_email)).first())
 
-    if user_exists:
-        code_str = f"{secrets.randbelow(1000000):06d}"
-        login_otp.set_otp(raw_email, code_str, prefix=RedisOTP.LOGIN_PREFIX)
-        ip = request.remote_addr
-        loc = get_ip_location(ip)
-        body = (
-            "Hi,\n\n"
-            f"Your ZK Vault login verification code is: {code_str} (Expires in 10 mins).\n\n"
-            "Request Details:\n"
-            "- Event: Account Authentication (via Signup)\n"
-            f"- Location: {loc} (IP: {ip})\n"
-            f"- Time: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-            "— ZK Vault Team"
-        )
-        send_email(raw_email, '[ZK Vault] Login Verification Code', body, sync=True)
-        session['login_email'] = raw_email
-        flash('A login verification code has been sent to your email.', 'success')
-        session['login_step'] = 'otp'
-        return redirect(url_for('login'))
-
     code_str = f"{secrets.randbelow(1000000):06d}"
+    # Store a signup OTP in both cases (undisclosed when already registered)
+    # so /verify_signup_otp cannot be used as an account-existence oracle.
     signup_otp.set_otp(raw_email, code_str)
     ip = request.remote_addr
     loc = get_ip_location(ip)
-    body = (
-        "Hi,\n\n"
-        f"Your ZK Vault registration verification code is: {code_str} (Expires in 10 mins).\n\n"
-        "Request Details:\n"
-        "- Event: Registration Verification\n"
-        f"- Location: {loc} (IP: {ip})\n"
-        f"- Time: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-        "Didn't request this code? You can safely ignore this email.\n\n"
-        "— ZK Vault Team"
-    )
-    sent = send_email(raw_email, '[ZK Vault] Your Verification Code', body)
+    now_str = utc_now().strftime('%Y-%m-%d %H:%M:%S')
+
+    if user_exists:
+        subject = '[ZK Vault] Account Already Registered'
+        body = (
+            "Hi,\n\n"
+            "Someone attempted to sign up for ZK Vault using this email address, "
+            "but an account is already registered.\n\n"
+            "If this was you, please sign in on the login page instead.\n\n"
+            "Request Details:\n"
+            "- Event: Registration Attempt (Existing Account)\n"
+            f"- Location: {loc} (IP: {ip})\n"
+            f"- Time: {now_str}\n\n"
+            "Didn't make this request? You can safely ignore this email.\n\n"
+            "— ZK Vault Team"
+        )
+    else:
+        subject = '[ZK Vault] Your Verification Code'
+        body = (
+            "Hi,\n\n"
+            f"Your ZK Vault registration verification code is: {code_str} (Expires in 10 mins).\n\n"
+            "Request Details:\n"
+            "- Event: Registration Verification\n"
+            f"- Location: {loc} (IP: {ip})\n"
+            f"- Time: {now_str}\n\n"
+            "Didn't request this code? You can safely ignore this email.\n\n"
+            "— ZK Vault Team"
+        )
+
+    sent = send_email(raw_email, subject, body)
     if not sent:
         flash('Failed to send verification code email. Please try again.', 'danger')
         return render_template('signup.html')
@@ -1253,7 +1372,7 @@ def request_signup_otp():
 @app.route('/verify_signup_otp', methods=['POST'])
 @limiter.limit("10 per minute")
 def verify_signup_otp():
-    email = request.form.get('email')
+    email = (request.form.get('email') or '').strip().lower()
     otp = request.form.get('otp')
     if not email or not otp:
         flash('Email and OTP are required.', 'danger')
@@ -1262,7 +1381,7 @@ def verify_signup_otp():
     ok, msg = signup_otp.verify_otp(email, otp)
     if ok:
         session['signup_verified_email'] = email
-        session['signup_verified_at'] = datetime.utcnow().isoformat()
+        session['signup_verified_at'] = utc_now().isoformat()
         flash('Email verified! Now set your vault password.', 'success')
         return redirect(url_for('set_password'))
     flash(msg, 'danger')
@@ -1388,7 +1507,7 @@ def request_logout_link():
     if not user:
         session.clear()
         return redirect(url_for('login'))
-    if user.logout_cooldown_until and user.logout_cooldown_until > datetime.utcnow():
+    if user.logout_cooldown_until and _as_utc(user.logout_cooldown_until) > utc_now():
         flash('Account temporarily locked.', 'danger')
         return redirect(url_for('login'))
     try:
@@ -1404,7 +1523,7 @@ def request_logout_link():
             "Request Details:\n"
             "- Event: Session Termination Request\n"
             f"- Location: {loc} (IP: {ip})\n"
-            f"- Time: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            f"- Time: {utc_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
             "— ZK Vault Team"
         )
         send_email(safe_decrypt_email(user.encrypted_email),
@@ -1426,9 +1545,9 @@ def terminate_sessions(token):
         user = db_session.query(User).filter_by(id=user_id).first()
         if user:
             clear_user_sessions(user_id)
-            user.logout_cooldown_until = datetime.utcnow() + timedelta(minutes=15)
+            user.logout_cooldown_until = utc_now() + timedelta(minutes=120)
             db_session.commit()
-            send_session_terminated_alert(user, 15)
+            send_session_terminated_alert(user, 120)
         session.clear()
         flash('All active sessions have been terminated.', 'success')
         return redirect(url_for('login'))
@@ -1451,14 +1570,15 @@ def terminate_sessions(token):
 # Vault unlock
 #
 # The client submits verifier_b64 (derived in-browser from the password).
-# The server checks it against the stored Argon2id hash.
-# No key is cached server-side. session['vault_unlocked'] is a UI hint only.
+# The server checks it against the stored Argon2id hash (users.verifier_hash).
 #
-# On a WRONG password: the user is redirected to /home (in a locked state), the real
-# escalating lockout (apply_vault_lockout) applies, and a lockout alert
-# email fires per the existing thresholds. There is no decoy/fake vault --
-# per spec, a wrong password must never produce a "success" outcome or
-# any populated data; the only thing it produces is a locked state.
+# On a RIGHT password: session['vault_unlocked'] = True, decoy_mode = False,
+#   and any prior decoy Redis records for the session are cleared.
+# On a WRONG password: session['vault_unlocked'] = False, decoy_mode = True.
+#   No lockout counter is incremented (rate limits still apply), a throttled
+#   security alert is emailed to the real owner, and /api/records serves and
+#   accepts writes strictly against session-scoped Redis decoy records so
+#   the real database is never exposed or modified.
 
 @app.route('/vault', methods=['GET'])
 @limiter.limit("1000 per day")
@@ -1466,8 +1586,10 @@ def vault():
     if 'user_id' not in session:
         flash('Please log in.', 'danger')
         return redirect(url_for('login'))
-        
-    if not session.get('vault_unlocked') and not session.get('vault_failed_attempt'):
+
+    is_unlocked = bool(session.get('vault_unlocked'))
+    is_decoy = _is_decoy_session()
+    if not is_unlocked and not is_decoy:
         session['login_step'] = 'password'
         return redirect(url_for('login'))
 
@@ -1480,14 +1602,16 @@ def vault():
                            user=user,
                            user_email=user_email,
                            salt=user.salt,
-                           secret_salt=user.secret_salt,
-                           has_secret=bool(user.secret_salt))
+                           secret_salt=(user.secret_salt if is_unlocked else ''),
+                           has_secret=(bool(user.secret_salt) if is_unlocked else False))
 
 @app.route('/unlock', methods=['GET', 'POST'])
 @limiter.limit("5 per minute")
+@limiter.limit("20 per hour", key_func=lambda: session.get('user_id') or get_remote_address())
 def unlock_vault():
+    is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json
     if 'user_id' not in session:
-        if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
+        if is_ajax:
             return jsonify(error='Please log in.'), 401
         flash('Please log in.', 'danger')
         return redirect(url_for('login'))
@@ -1495,31 +1619,63 @@ def unlock_vault():
     user = db_session.query(User).filter_by(id=session['user_id']).first()
     if not user:
         session.clear()
-        if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
+        if is_ajax:
             return jsonify(error='User not found.'), 401
         return redirect(url_for('login'))
 
-    if user.logout_cooldown_until and user.logout_cooldown_until > datetime.utcnow():
-        if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
+    if user.logout_cooldown_until and _as_utc(user.logout_cooldown_until) > utc_now():
+        if is_ajax:
             return jsonify(error='Account temporarily locked.'), 403
         flash('Account temporarily locked.', 'danger')
+        return redirect(url_for('login'))
+
+    if user.lock_until and _as_utc(user.lock_until) > utc_now():
+        remaining = int((_as_utc(user.lock_until) - utc_now()).total_seconds() // 60)
+        msg = f'Vault locked for {remaining} more minutes.'
+        if is_ajax:
+            return jsonify(error=msg), 403
+        flash(msg, 'danger')
         return redirect(url_for('login'))
 
     if request.method == 'GET':
         return redirect(url_for('vault'))
 
-    # True ZK mode: the server does NOT verify the password.
-    # The client derives key1 = Argon2id(password, salt) locally.
-    # We unconditionally unlock the session and serve ciphertext.
-    # If the password was wrong, the client-side AES-GCM decryption will
-    # produce an authentication tag failure and show empty/garbled data.
-    # The server never knows whether the password was correct.
-    session['vault_unlocked'] = True
-    session.pop('after_signup', None)
-    log_activity(session.get('vault_session_id'), "VAULT UNLOCKED (true-ZK mode)")
-    if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json or request.accept_mimetypes.accept_json:
+    verifier_b64 = request.form.get('verifier', '').strip()
+    try:
+        validate_verifier_b64(verifier_b64, 'verifier')
+    except ValueError as e:
+        if is_ajax:
+            return jsonify(error=str(e)), 400
+        flash(str(e), 'danger')
+        return redirect(url_for('login'))
+
+    vsid = session.get('vault_session_id')
+    if check_verifier(verifier_b64, user.verifier_hash):
+        user = db_session.query(User).filter_by(id=session['user_id']).with_for_update().first()
+        user.failed_attempts = 0
+        user.lock_until = None
+        db_session.commit()
+        session['vault_unlocked'] = True
+        session['decoy_mode'] = False
+        _clear_decoy_records(vsid)
+        log_activity(vsid, "VAULT UNLOCKED")
+        if is_ajax:
+            return jsonify(success=True)
+        flash('Vault unlocked!', 'success')
+        return redirect(url_for('vault'))
+
+    # Wrong password: enter decoy mode (no lockout, alert owner, isolate from real DB).
+    session['vault_unlocked'] = False
+    session['decoy_mode'] = True
+    session.pop('secret_unlocked', None)
+    _get_or_init_decoy_records(vsid)
+    log_activity(vsid, f"DECOY VAULT ENTERED (invalid password) from IP {request.remote_addr}")
+    try:
+        send_decoy_mode_alert(user)
+    except Exception as e:
+        logger.error(f"Failed to send decoy mode alert: {e}")
+    if is_ajax:
         return jsonify(success=True)
-    flash('Vault unlocked!', 'success')
     return redirect(url_for('vault'))
 
 @app.route('/home', methods=['GET'])
@@ -1538,15 +1694,6 @@ def home():
 # The server serves downloads as application/octet-stream with a generic
 # name; the browser decrypts and re-presents the real name/type.
 
-def _require_logged_in_user():
-    """Return (user, None) or (None, error_response) for any authenticated user."""
-    if 'user_id' not in session:
-        return None, (jsonify(error='Please log in.'), 401)
-    user = db_session.query(User).filter_by(id=session['user_id']).first()
-    if not user:
-        return None, (jsonify(error='User not found.'), 403)
-    return user, None
-
 def _require_vault_unlocked():
     """Return (user, None) or (None, error_response)."""
     if not session.get('vault_unlocked'):
@@ -1559,7 +1706,14 @@ def _require_vault_unlocked():
 @app.route('/api/records', methods=['GET'])
 @limiter.limit("1000 per day")
 def api_list_records():
-    user, err = _require_logged_in_user()
+    if _is_decoy_session():
+        records = _get_or_init_decoy_records(session.get('vault_session_id'))
+        return jsonify([
+            {'id': r['id'], 'ciphertext': r['ciphertext'], 'created_at': r['created_at']}
+            for r in records
+        ])
+
+    user, err = _require_vault_unlocked()
     if err:
         return err
     records = (db_session.query(NormalRecord)
@@ -1567,14 +1721,14 @@ def api_list_records():
                .order_by(NormalRecord.created_at.desc())
                .all())
     return jsonify([{'id': r.id, 'ciphertext': r.encrypted_payload,
-                     'created_at': r.created_at.isoformat() if r.created_at else None}
+                     'created_at': _as_utc(r.created_at).isoformat() if r.created_at else None}
                     for r in records])
 
 @app.route('/api/records', methods=['POST'])
 @limiter.limit("1000 per hour")
 def api_create_record():
     """
-    Expects JSON: { "ciphertext": "<base64 AES-GCM blob>" }
+    Expects JSON: { "id"?: "<11-char id>", "ciphertext": "<base64 AES-GCM blob>" }
     The blob contains title, notes, and file data, all encrypted client-side.
 
     CSRF note: CSRFProtect checks the X-CSRFToken request header for JSON
@@ -1582,6 +1736,36 @@ def api_create_record():
       headers: { 'X-CSRFToken': getCookie('csrf_token') }
     SameSite=Strict is a strong second layer but is not a substitute.
     """
+    if _is_decoy_session():
+        data = request.get_json(silent=True)
+        if not data or 'ciphertext' not in data:
+            return jsonify(error='Missing ciphertext'), 400
+        ciphertext = data['ciphertext']
+        if not isinstance(ciphertext, str):
+            return jsonify(error='ciphertext must be a string'), 400
+        size = len(ciphertext.encode('utf-8'))
+        if size > DECOY_MAX_RECORD_BYTES:
+            return jsonify(error='Storage quota exceeded'), 400
+        record_id, id_err = _resolve_record_id(data)
+        if id_err:
+            return id_err
+        vsid = session.get('vault_session_id')
+        records = _get_or_init_decoy_records(vsid)
+        if len(records) >= DECOY_MAX_RECORDS:
+            return jsonify(error=f"Record limit reached ({app.config['MAX_RECORDS_PER_USER']})"), 400
+        if any(r['id'] == record_id for r in records):
+            return jsonify(error='Record ID already exists'), 409
+        records.insert(0, {
+            'id': record_id,
+            'ciphertext': ciphertext,
+            'size': size,
+            'created_at': utc_now().isoformat(),
+        })
+        if not _save_decoy_records(vsid, records):
+            return jsonify(error='Storage temporarily unavailable'), 503
+        log_activity(vsid, "DECOY RECORD CREATED", f"ID: {record_id}")
+        return jsonify(id=record_id), 201
+
     user, err = _require_vault_unlocked()
     if err:
         return err
@@ -1600,6 +1784,10 @@ def api_create_record():
     if size > MAX_SINGLE_RECORD_BYTES:
         return jsonify(error='Single record exceeds maximum allowed size'), 400
 
+    record_id, id_err = _resolve_record_id(data)
+    if id_err:
+        return id_err
+
     # Atomic quota check and update
     user = (db_session.query(User)
             .filter_by(id=session['user_id'])
@@ -1613,12 +1801,20 @@ def api_create_record():
     if user.storage_bytes + size > max_bytes:
         return jsonify(error=f"Storage quota exceeded ({app.config['MAX_STORAGE_PER_USER_MB']} MB)"), 400
 
-    rec = NormalRecord(id=generate_record_id(), user_id=user.id,
+    if db_session.query(NormalRecord).filter_by(id=record_id).first():
+        db_session.rollback()
+        return jsonify(error='Record ID already exists'), 409
+
+    rec = NormalRecord(id=record_id, user_id=user.id,
                        encrypted_payload=ciphertext, size=size)
     user.record_count += 1
     user.storage_bytes += size
     db_session.add(rec)
-    db_session.commit()
+    try:
+        db_session.commit()
+    except IntegrityError:
+        db_session.rollback()
+        return jsonify(error='Record ID already exists'), 409
 
     log_activity(session.get('vault_session_id'), "RECORD CREATED", f"ID: {rec.id}")
     return jsonify(id=rec.id), 201
@@ -1630,6 +1826,28 @@ def api_update_record(record_id):
     Expects JSON: { "ciphertext": "<new base64 AES-GCM blob>" }
     Storage delta is applied atomically.
     """
+    if _is_decoy_session():
+        data = request.get_json(silent=True)
+        if not data or 'ciphertext' not in data:
+            return jsonify(error='Missing ciphertext'), 400
+        new_ciphertext = data['ciphertext']
+        if not isinstance(new_ciphertext, str):
+            return jsonify(error='ciphertext must be a string'), 400
+        new_size = len(new_ciphertext.encode('utf-8'))
+        if new_size > DECOY_MAX_RECORD_BYTES:
+            return jsonify(error='Storage quota exceeded'), 400
+        vsid = session.get('vault_session_id')
+        records = _get_or_init_decoy_records(vsid)
+        for r in records:
+            if r['id'] == record_id:
+                r['ciphertext'] = new_ciphertext
+                r['size'] = new_size
+                if not _save_decoy_records(vsid, records):
+                    return jsonify(error='Storage temporarily unavailable'), 503
+                log_activity(vsid, "DECOY RECORD UPDATED", f"ID: {record_id}")
+                return jsonify(ok=True)
+        return jsonify(error='Record not found'), 404
+
     user, err = _require_vault_unlocked()
     if err:
         return err
@@ -1638,32 +1856,31 @@ def api_update_record(record_id):
     if not data or 'ciphertext' not in data:
         return jsonify(error='Missing ciphertext'), 400
 
-    rec = (db_session.query(NormalRecord)
-           .filter_by(id=record_id, user_id=user.id)
-           .first())
-    if not rec:
-        return jsonify(error='Record not found'), 404
-
     new_ciphertext = data['ciphertext']
     if not isinstance(new_ciphertext, str):
         return jsonify(error='ciphertext must be a string'), 400
     new_size = len(new_ciphertext.encode('utf-8'))
     if new_size > MAX_SINGLE_RECORD_BYTES:
         return jsonify(error='Single record exceeds maximum allowed size'), 400
-    size_delta = new_size - rec.size
 
     user = (db_session.query(User)
             .filter_by(id=session['user_id'])
             .with_for_update()
             .first())
+    rec = (db_session.query(NormalRecord)
+           .filter_by(id=record_id, user_id=user.id)
+           .first())
+    if not rec:
+        return jsonify(error='Record not found'), 404
 
+    size_delta = new_size - rec.size
     max_bytes = app.config['MAX_STORAGE_PER_USER_MB'] * 1024 * 1024
     if user.storage_bytes + size_delta > max_bytes:
         return jsonify(error='Storage quota exceeded'), 400
 
     rec.encrypted_payload = new_ciphertext
     rec.size = new_size
-    user.storage_bytes += size_delta
+    user.storage_bytes = max(0, user.storage_bytes + size_delta)
     db_session.commit()
 
     log_activity(session.get('vault_session_id'), "RECORD UPDATED", f"ID: {record_id}")
@@ -1672,6 +1889,17 @@ def api_update_record(record_id):
 @app.route('/api/records/<record_id>', methods=['DELETE'])
 @limiter.limit("200 per hour")
 def api_delete_record(record_id):
+    if _is_decoy_session():
+        vsid = session.get('vault_session_id')
+        records = _get_or_init_decoy_records(vsid)
+        remaining = [r for r in records if r['id'] != record_id]
+        if len(remaining) == len(records):
+            return jsonify(error='Record not found'), 404
+        if not _save_decoy_records(vsid, remaining):
+            return jsonify(error='Storage temporarily unavailable'), 503
+        log_activity(vsid, "DECOY RECORD DELETED", f"ID: {record_id}")
+        return jsonify(ok=True)
+
     user, err = _require_vault_unlocked()
     if err:
         return err
@@ -1701,6 +1929,13 @@ def api_delete_record(record_id):
 @app.route('/api/records/<record_id>/file/<int:file_index>', methods=['GET'])
 @limiter.limit("200 per hour")
 def api_download_file(record_id, file_index):
+    if _is_decoy_session():
+        records = _get_or_init_decoy_records(session.get('vault_session_id'))
+        rec = next((r for r in records if r['id'] == record_id), None)
+        if not rec:
+            abort(404)
+        return jsonify(ciphertext=rec['ciphertext'], file_index=file_index)
+
     user, err = _require_vault_unlocked()
     if err:
         return err
@@ -1803,8 +2038,10 @@ def api_change_password():
         db_session.rollback()
         return jsonify(error='User not found'), 404
 
-    if user.lock_until and user.lock_until > datetime.utcnow():
-        remaining = int((user.lock_until - datetime.utcnow()).total_seconds() // 60)
+    now = utc_now()
+    lock_until = _as_utc(user.lock_until)
+    if lock_until and lock_until > now:
+        remaining = int((lock_until - now).total_seconds() // 60)
         db_session.rollback()
         return jsonify(error=f'Vault locked for {remaining} more minutes'), 423
 
@@ -1830,8 +2067,9 @@ def api_change_password():
             db_session.rollback()
             return jsonify(error=str(e)), 400
 
-        if user.secret_lock_until and user.secret_lock_until > datetime.utcnow():
-            remaining = int((user.secret_lock_until - datetime.utcnow()).total_seconds() // 60)
+        secret_lock_until = _as_utc(user.secret_lock_until)
+        if secret_lock_until and secret_lock_until > now:
+            remaining = int((secret_lock_until - now).total_seconds() // 60)
             db_session.rollback()
             return jsonify(error=f'Secret vault locked for {remaining} more minutes'), 423
 
@@ -1840,19 +2078,46 @@ def api_change_password():
                 return jsonify(error='Too many secret vault failures. Re-auth required.'), 401
             return jsonify(error='Incorrect current secret code'), 401
 
-    # Validate all record IDs belong to this user before touching anything
-    incoming_ids = {r['id'] for r in data['records']}
+    # Validate unique record IDs, per-record size, total quota, and ownership before writing
+    incoming_ids_list = [r['id'] for r in data['records']]
+    if len(incoming_ids_list) != len(set(incoming_ids_list)):
+        db_session.rollback()
+        return jsonify(error='Duplicate record IDs in request'), 400
+    incoming_ids = set(incoming_ids_list)
     existing = {r.id for r in db_session.query(NormalRecord).filter_by(user_id=user.id).all()}
     if incoming_ids != existing:
         db_session.rollback()
         return jsonify(error='Record set mismatch -- re-fetch and retry'), 409
 
     if has_secret:
-        secret_incoming = {r['id'] for r in data['secret_records']}
+        secret_ids_list = [r['id'] for r in data['secret_records']]
+        if len(secret_ids_list) != len(set(secret_ids_list)):
+            db_session.rollback()
+            return jsonify(error='Duplicate secret record IDs in request'), 400
+        secret_incoming = set(secret_ids_list)
         secret_existing = {r.id for r in db_session.query(SecretRecord).filter_by(user_id=user.id).all()}
         if secret_incoming != secret_existing:
             db_session.rollback()
             return jsonify(error='Secret record set mismatch -- re-fetch and retry'), 409
+
+    max_bytes = app.config['MAX_STORAGE_PER_USER_MB'] * 1024 * 1024
+    planned_storage = 0
+    for item in data['records']:
+        item_size = len(item['ciphertext'].encode('utf-8'))
+        if item_size > MAX_SINGLE_RECORD_BYTES:
+            db_session.rollback()
+            return jsonify(error='Single record exceeds maximum allowed size'), 400
+        planned_storage += item_size
+    if has_secret:
+        for item in data['secret_records']:
+            item_size = len(item['ciphertext'].encode('utf-8'))
+            if item_size > MAX_SINGLE_RECORD_BYTES:
+                db_session.rollback()
+                return jsonify(error='Single record exceeds maximum allowed size'), 400
+            planned_storage += item_size
+    if planned_storage > max_bytes:
+        db_session.rollback()
+        return jsonify(error=f"Storage quota exceeded ({app.config['MAX_STORAGE_PER_USER_MB']} MB)"), 400
 
     try:
         new_storage = 0
@@ -1882,6 +2147,7 @@ def api_change_password():
         user.salt = data['new_salt']
         user.verifier_hash = hash_verifier(data['new_verifier'])
         user.storage_bytes = new_storage
+        user.record_count = len(data['records']) + (len(data['secret_records']) if has_secret else 0)
         # Reset lockout counters on successful credential change
         user.failed_attempts = 0
         user.lock_until = None
@@ -1917,6 +2183,8 @@ def api_get_secret_salt():
     """Return the secret vault salt so the client can derive key2."""
     if 'user_id' not in session:
         return jsonify(error='Please log in'), 401
+    if not session.get('vault_unlocked'):
+        return jsonify(error='Vault locked'), 403
     user = db_session.query(User).filter_by(id=session['user_id']).first()
     if not user or not user.secret_salt:
         return jsonify(error='Secret vault not set up'), 404
@@ -1934,6 +2202,11 @@ def secret_setup():
         if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
             return jsonify(error='User not found.'), 401
         return redirect(url_for('login'))
+    if not session.get('vault_unlocked'):
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
+            return jsonify(error='Vault locked. Please unlock first.'), 403
+        flash('Vault is locked. Please unlock first.', 'danger')
+        return redirect(url_for('unlock_vault'))
     if user.secret_salt:
         if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
             return jsonify(error='Secret vault already set up.'), 400
@@ -1988,6 +2261,11 @@ def secret_unlock():
         if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
             return jsonify(error='User not found.'), 401
         return redirect(url_for('login'))
+    if not session.get('vault_unlocked'):
+        if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
+            return jsonify(error='Vault locked. Please unlock first.'), 403
+        flash('Vault is locked. Please unlock first.', 'danger')
+        return redirect(url_for('unlock_vault'))
     if not user.secret_salt:
         if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
             return jsonify(error='Secret vault not set up.'), 400
@@ -1998,8 +2276,10 @@ def secret_unlock():
             return jsonify(error='Re-authentication required.'), 403
         flash('Too many failures. Please re-authenticate.', 'danger')
         return redirect(url_for('secret_reauth'))
-    if user.secret_lock_until and user.secret_lock_until > datetime.utcnow():
-        remaining = int((user.secret_lock_until - datetime.utcnow()).total_seconds() // 60)
+    now = utc_now()
+    secret_lock_until = _as_utc(user.secret_lock_until)
+    if secret_lock_until and secret_lock_until > now:
+        remaining = int((secret_lock_until - now).total_seconds() // 60)
         msg = f'Secret vault locked. Try again in {remaining} minutes.'
         if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
             return jsonify(error=msg), 403
@@ -2059,6 +2339,16 @@ def api_user_quota():
     user = db_session.query(User).filter_by(id=session['user_id']).first()
     if not user:
         return jsonify(error='User not found'), 403
+    if _is_decoy_session():
+        decoy_records = _get_or_init_decoy_records(session.get('vault_session_id'))
+        return jsonify({
+            'storage_bytes': sum(r.get('size', 0) for r in decoy_records),
+            'record_count': len(decoy_records),
+            'max_storage_mb': app.config['MAX_STORAGE_PER_USER_MB'],
+            'max_records': app.config['MAX_RECORDS_PER_USER'],
+            'name': user.name,
+            'has_secret': False,
+        })
     return jsonify({
         'storage_bytes': user.storage_bytes or 0,
         'record_count': user.record_count or 0,
@@ -2093,7 +2383,7 @@ def api_list_secret_records():
                .order_by(SecretRecord.created_at.desc())
                .all())
     return jsonify([{'id': r.id, 'ciphertext': r.encrypted_payload,
-                     'created_at': r.created_at.isoformat() if r.created_at else None}
+                     'created_at': _as_utc(r.created_at).isoformat() if r.created_at else None}
                     for r in records])
 
 @app.route('/api/secret/records', methods=['POST'])
@@ -2114,6 +2404,10 @@ def api_create_secret_record():
     if size > MAX_SINGLE_RECORD_BYTES:
         return jsonify(error='Single record exceeds maximum allowed size'), 400
 
+    record_id, id_err = _resolve_record_id(data)
+    if id_err:
+        return id_err
+
     user = (db_session.query(User)
             .filter_by(id=session['user_id'])
             .with_for_update()
@@ -2126,15 +2420,68 @@ def api_create_secret_record():
     if user.storage_bytes + size > max_bytes:
         return jsonify(error='Storage quota exceeded'), 400
 
-    rec = SecretRecord(id=generate_record_id(), user_id=user.id,
+    if db_session.query(SecretRecord).filter_by(id=record_id).first():
+        db_session.rollback()
+        return jsonify(error='Record ID already exists'), 409
+
+    rec = SecretRecord(id=record_id, user_id=user.id,
                        encrypted_payload=ciphertext, size=size)
     user.record_count += 1
     user.storage_bytes += size
     db_session.add(rec)
-    db_session.commit()
+    try:
+        db_session.commit()
+    except IntegrityError:
+        db_session.rollback()
+        return jsonify(error='Record ID already exists'), 409
 
     log_activity(session.get('vault_session_id'), "SECRET RECORD CREATED", f"ID: {rec.id}")
     return jsonify(id=rec.id), 201
+
+@app.route('/api/secret/records/<record_id>', methods=['PUT'])
+@limiter.limit("200 per hour")
+def api_update_secret_record(record_id):
+    """
+    Expects JSON: { "ciphertext": "<new base64 AES-GCM blob>" }
+    Storage delta is applied atomically.
+    """
+    user, err = _require_secret_unlocked()
+    if err:
+        return err
+
+    data = request.get_json(silent=True)
+    if not data or 'ciphertext' not in data:
+        return jsonify(error='Missing ciphertext'), 400
+
+    new_ciphertext = data['ciphertext']
+    if not isinstance(new_ciphertext, str):
+        return jsonify(error='ciphertext must be a string'), 400
+    new_size = len(new_ciphertext.encode('utf-8'))
+    if new_size > MAX_SINGLE_RECORD_BYTES:
+        return jsonify(error='Single record exceeds maximum allowed size'), 400
+
+    user = (db_session.query(User)
+            .filter_by(id=session['user_id'])
+            .with_for_update()
+            .first())
+    rec = (db_session.query(SecretRecord)
+           .filter_by(id=record_id, user_id=user.id)
+           .first())
+    if not rec:
+        return jsonify(error='Record not found'), 404
+
+    size_delta = new_size - rec.size
+    max_bytes = app.config['MAX_STORAGE_PER_USER_MB'] * 1024 * 1024
+    if user.storage_bytes + size_delta > max_bytes:
+        return jsonify(error='Storage quota exceeded'), 400
+
+    rec.encrypted_payload = new_ciphertext
+    rec.size = new_size
+    user.storage_bytes = max(0, user.storage_bytes + size_delta)
+    db_session.commit()
+
+    log_activity(session.get('vault_session_id'), "SECRET RECORD UPDATED", f"ID: {record_id}")
+    return jsonify(ok=True)
 
 @app.route('/api/secret/records/<record_id>', methods=['DELETE'])
 @limiter.limit("200 per hour")
@@ -2184,8 +2531,8 @@ def secret_reauth():
 
     if request.method == 'POST':
         code_str = f"{secrets.randbelow(1000000):06d}"
-        redis_client.setex(f"{SECRET_REAUTH_ATTEMPTS_PREFIX}{uid}",
-                           SECRET_REAUTH_ATTEMPTS_TTL, 0)
+        redis_client.set(f"{SECRET_REAUTH_ATTEMPTS_PREFIX}{uid}", 0,
+                         ex=SECRET_REAUTH_ATTEMPTS_TTL, nx=True)
         # Store OTP in Redis (not session) to avoid Redis-access exfiltration
         redis_client.setex(
             f"{SECRET_REAUTH_OTP_PREFIX}{uid}",
@@ -2200,7 +2547,7 @@ def secret_reauth():
             "Request Details:\n"
             "- Event: Secret Vault Re-authentication\n"
             f"- Location: {loc} (IP: {ip})\n"
-            f"- Time: {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+            f"- Time: {utc_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
             "— ZK Vault Team"
         )
         sent = send_email(safe_decrypt_email(user.encrypted_email),
@@ -2227,6 +2574,9 @@ def secret_reauth_verify():
         return redirect(url_for('login'))
 
     otp = request.form.get('otp')
+    if otp is None or not str(otp).strip():
+        flash('OTP is required.', 'danger')
+        return redirect(url_for('secret_reauth'))
     otp_key = f"{SECRET_REAUTH_OTP_PREFIX}{uid}"
     try:
         otp_raw = redis_client.get(otp_key)
@@ -2240,17 +2590,21 @@ def secret_reauth_verify():
         return redirect(url_for('secret_reauth'))
 
     otp_data = json.loads(otp_raw)
+    if otp_data.get('used'):
+        flash('OTP already used. Request a new one.', 'danger')
+        return redirect(url_for('secret_reauth'))
     stored_otp = otp_data.get('code')
 
     attempts_key = f"{SECRET_REAUTH_ATTEMPTS_PREFIX}{uid}"
     try:
         attempts = redis_client.incr(attempts_key)
+        if attempts == 1:
+            redis_client.expire(attempts_key, SECRET_REAUTH_ATTEMPTS_TTL)
         if attempts > 5:
-            redis_client.delete(attempts_key)
             redis_client.delete(otp_key)
-            flash('Too many attempts.', 'danger')
+            flash('Too many attempts. Please try again later.', 'danger')
             return redirect(url_for('secret_reauth'))
-        if not hmac.compare_digest(str(otp), str(stored_otp)):
+        if not stored_otp or not hmac.compare_digest(str(otp).strip(), str(stored_otp)):
             flash(f'Invalid OTP. {5 - attempts} attempts remaining.', 'danger')
             return redirect(url_for('secret_reauth'))
     except RedisError as e:
@@ -2259,6 +2613,8 @@ def secret_reauth_verify():
         return redirect(url_for('secret_reauth'))
 
     user.secret_reauthentication_required = False
+    user.secret_failed_attempts = 0
+    user.secret_lock_until = None
     db_session.commit()
     redis_client.delete(otp_key)
     redis_client.delete(attempts_key)
@@ -2275,17 +2631,24 @@ def secret_reauth_verify():
 @app.route('/delete_account', methods=['POST'])
 @limiter.limit("3 per hour")
 def delete_account():
+    is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json
     uid = session.get('user_id')
     if not uid:
+        if is_ajax:
+            return jsonify(error='Please log in.'), 401
         flash('Please log in.', 'danger')
         return redirect(url_for('login'))
     if not session.get('vault_unlocked'):
+        if is_ajax:
+            return jsonify(error='Please unlock your vault first.'), 403
         flash('Please unlock your vault first.', 'danger')
         return redirect(url_for('unlock_vault'))
 
     user = db_session.query(User).filter_by(id=uid).first()
     if not user:
         session.clear()
+        if is_ajax:
+            return jsonify(error='User not found.'), 401
         return redirect(url_for('login'))
 
     # Re-verify vault password before irreversible deletion
@@ -2293,10 +2656,14 @@ def delete_account():
     try:
         validate_verifier_b64(verifier_b64, 'verifier')
     except ValueError:
+        if is_ajax:
+            return jsonify(error='Password verification required to delete account.'), 400
         flash('Password verification required to delete account.', 'danger')
         return redirect(url_for('home'))
 
     if not check_verifier(verifier_b64, user.verifier_hash):
+        if is_ajax:
+            return jsonify(error='Incorrect password. Account deletion cancelled.'), 401
         flash('Incorrect password. Account deletion cancelled.', 'danger')
         return redirect(url_for('home'))
 
@@ -2308,6 +2675,8 @@ def delete_account():
     db_session.commit()
     send_account_deletion_alert(user_email)
     session.clear()
+    if is_ajax:
+        return jsonify(ok=True, message='Account deleted.'), 200
     flash('Account deleted.', 'success')
     return redirect(url_for('login'))
 
@@ -2318,6 +2687,7 @@ def delete_account():
 def logout():
     uid = session.pop('user_id', None)
     vsid = session.pop('vault_session_id', None)
+    _clear_decoy_records(vsid)
     if uid:
         user = db_session.query(User).filter_by(id=uid).first()
         if user:

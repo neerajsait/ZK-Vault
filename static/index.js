@@ -10,6 +10,7 @@ import {
     encryptRecord,
     decryptRecord,
     generateSalt,
+    generateRecordId,
     validateVaultPassword,
     validateSecretCode,
     setVaultKey1,
@@ -145,12 +146,19 @@ function showSection(sectionName) {
         updateQuota();
     } else if (sectionName === 'secret' && isUnlocked) {
         const secretKey = getSecretVaultKey();
+        const hasSecret = Boolean($('#secretSaltB64')?.value);
         if (secretKey) {
+            $('#secret-setup-container')?.classList.add('hidden');
             $('#secret-lock-container')?.classList.add('hidden');
             $('#secret-records-container')?.classList.remove('hidden');
             loadSecretRecords();
-        } else {
+        } else if (hasSecret) {
+            $('#secret-setup-container')?.classList.add('hidden');
             $('#secret-lock-container')?.classList.remove('hidden');
+            $('#secret-records-container')?.classList.add('hidden');
+        } else {
+            $('#secret-setup-container')?.classList.remove('hidden');
+            $('#secret-lock-container')?.classList.add('hidden');
             $('#secret-records-container')?.classList.add('hidden');
         }
     } else if (sectionName === 'settings') {
@@ -234,7 +242,8 @@ function setupUnlockForm() {
                 credentials: 'same-origin'
             });
 
-            const data = await resp.json().catch(() => ({}));
+            const isJson = (resp.headers.get('content-type') || '').includes('application/json');
+            const data = isJson ? await resp.json().catch(() => ({})) : {};
 
             if (resp.ok && data.success) {
                 setVaultKey1(key1Bytes);
@@ -276,64 +285,11 @@ async function loadRecords() {
         const data = await apiFetch('/api/records');
         if (!data || data.length === 0) {
             cachedNormalRecords = [];
-            
-            if (key1 && sessionStorage.getItem('_create_welcome_record') === 'true') {
-                sessionStorage.removeItem('_create_welcome_record');
-                try {
-                    list.innerHTML = '<div class="loading">Creating welcome record…</div>';
-                    const welcomeTitle = "Welcome to ZK Vault";
-                    const welcomeNotes = "Your account has been successfully created and your encryption keys have been derived!\n\nThis record is encrypted with your master password. Only you can read it. You can delete this record whenever you like.";
-                    const ciphertext = await encryptRecord(key1, { title: welcomeTitle, notes: welcomeNotes, files: [] });
-                    await apiFetch('/api/records', { method: 'POST', body: { ciphertext } });
-                    return loadRecords();
-                } catch (e) {
-                    console.error("Failed to create welcome record", e);
-                }
-            }
-            
             list.innerHTML = '<p style="text-align: center; color: var(--text-secondary); padding: 2rem;">No records found. Click "+ New Record" to create one!</p>';
             return;
         }
 
-        if (key1) {
-            const decryptedList = [];
-            for (const rec of data) {
-                try {
-                    const decrypted = await decryptRecord(key1, rec.ciphertext);
-                    decryptedList.push({
-                        id: rec.id,
-                        title: decrypted.title || 'Untitled',
-                        notes: decrypted.notes || '',
-                        files: decrypted.files || [],
-                        created_at: rec.created_at,
-                        isEncrypted: false
-                    });
-                } catch (err) {
-                    decryptedList.push({
-                        id: rec.id,
-                        title: '⚠️ [Decryption Failed]',
-                        notes: '',
-                        files: [],
-                        created_at: rec.created_at,
-                        isEncrypted: false
-                    });
-                }
-            }
-            cachedNormalRecords = decryptedList;
-            renderRecordList(decryptedList, list, false);
-        } else {
-            // Encrypted mode
-            const encryptedList = data.map(rec => ({
-                id: rec.id,
-                title: `🔒 Encrypted Record (${rec.id})`,
-                notes: `[Raw Ciphertext Payload]\n${rec.ciphertext}`,
-                ciphertext: rec.ciphertext,
-                files: [],
-                created_at: rec.created_at,
-                isEncrypted: true
-            }));
-            cachedNormalRecords = encryptedList;
-
+        const renderEncryptedBanner = (records) => {
             const bannerHtml = `
                 <div style="background: rgba(255, 170, 0, 0.05); border: 1px solid rgba(255, 170, 0, 0.2); border-radius: var(--radius-lg); padding: 1.25rem; margin-bottom: 2rem; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 1rem;">
                     <div>
@@ -355,9 +311,57 @@ async function loadRecords() {
 
             const recordsContainer = document.createElement('div');
             list.appendChild(recordsContainer);
-            renderRecordList(encryptedList, recordsContainer, false);
+            renderRecordList(records, recordsContainer, false);
 
             $('#btn-switch-to-unlock')?.addEventListener('click', () => showSection('unlock'));
+        };
+
+        if (key1) {
+            const renderedList = [];
+            let failedCount = 0;
+            for (const rec of data) {
+                try {
+                    const decrypted = await decryptRecord(key1, rec.ciphertext, rec.id);
+                    renderedList.push({
+                        id: rec.id,
+                        title: decrypted.title || 'Untitled',
+                        notes: decrypted.notes || '',
+                        files: decrypted.files || [],
+                        created_at: rec.created_at,
+                        isEncrypted: false
+                    });
+                } catch (err) {
+                    failedCount++;
+                    renderedList.push({
+                        id: rec.id,
+                        title: `🔒 Encrypted Record (${rec.id})`,
+                        notes: `[Raw Ciphertext Payload]\n${rec.ciphertext}`,
+                        ciphertext: rec.ciphertext,
+                        files: [],
+                        created_at: rec.created_at,
+                        isEncrypted: true
+                    });
+                }
+            }
+            cachedNormalRecords = renderedList;
+            if (failedCount > 0) {
+                renderEncryptedBanner(renderedList);
+            } else {
+                renderRecordList(renderedList, list, false);
+            }
+        } else {
+            // Encrypted mode
+            const encryptedList = data.map(rec => ({
+                id: rec.id,
+                title: `🔒 Encrypted Record (${rec.id})`,
+                notes: `[Raw Ciphertext Payload]\n${rec.ciphertext}`,
+                ciphertext: rec.ciphertext,
+                files: [],
+                created_at: rec.created_at,
+                isEncrypted: true
+            }));
+            cachedNormalRecords = encryptedList;
+            renderEncryptedBanner(encryptedList);
         }
     } catch (err) {
         list.innerHTML = `<p class="error">Failed to load records: ${escapeHtml(err.message)}</p>`;
@@ -477,19 +481,21 @@ function setupRecordModals() {
         showStatus(statusEl, 'Encrypting record in browser…', false);
 
         try {
+            const targetId = recId || generateRecordId();
             const ciphertext = await encryptRecord(rawKey, {
                 title,
                 notes,
                 files: pendingFileAttachments
-            });
+            }, targetId);
 
             const endpoint = isSecret ? '/api/secret/records' : '/api/records';
             const method = recId ? 'PUT' : 'POST';
-            const url = recId ? `${endpoint}/${recId}` : endpoint;
+            const url = recId ? `${endpoint}/${targetId}` : endpoint;
+            const body = recId ? { ciphertext } : { id: targetId, ciphertext };
 
             await apiFetch(url, {
                 method,
-                body: { ciphertext }
+                body
             });
 
             modal.classList.add('hidden');
@@ -708,6 +714,7 @@ function setupSecretSetupForm() {
                 if ($('#secretSaltB64')) $('#secretSaltB64').value = saltB64;
 
                 $('#secret-setup-container')?.classList.add('hidden');
+                $('#secret-lock-container')?.classList.add('hidden');
                 $('#secret-records-container')?.classList.remove('hidden');
                 hideStatus(statusEl);
 
@@ -777,17 +784,28 @@ function setupSecretVault() {
                 credentials: 'same-origin'
             });
 
-            if (resp.ok) {
+            const isJson = (resp.headers.get('content-type') || '').includes('application/json');
+            const resData = isJson ? await resp.json().catch(() => ({})) : {};
+
+            if (resp.ok && resData.success) {
                 const secretKey = await deriveSecretVaultKey(key1, key2);
                 setSecretVaultKey(secretKey);
 
-                $('#secret-lock-container').classList.add('hidden');
-                $('#secret-records-container').classList.remove('hidden');
+                $('#secret-lock-container')?.classList.add('hidden');
+                $('#secret-records-container')?.classList.remove('hidden');
                 hideStatus(statusEl);
 
                 loadSecretRecords();
+            } else if (resp.status === 429) {
+                showStatus(statusEl, resData.error || 'Too many attempts. Please wait a minute and try again.', true);
+            } else if (resp.status === 403) {
+                showStatus(statusEl, resData.error || 'Secret vault is locked or requires re-authentication.', true);
+            } else if (resp.status === 401) {
+                showStatus(statusEl, resData.error || 'Authentication required. Please log in again.', true);
+            } else if (!resp.ok) {
+                showStatus(statusEl, resData.error || `Unlock failed (HTTP ${resp.status}).`, true);
             } else {
-                showStatus(statusEl, 'Incorrect secret code.', true);
+                showStatus(statusEl, resData.error || 'Unexpected response while unlocking secret vault.', true);
             }
         } catch (err) {
             showStatus(statusEl, `Error: ${err.message}`, true);
@@ -816,7 +834,7 @@ async function loadSecretRecords() {
         const decryptedList = [];
         for (const rec of data) {
             try {
-                const decrypted = await decryptRecord(secretKey, rec.ciphertext);
+                const decrypted = await decryptRecord(secretKey, rec.ciphertext, rec.id);
                 decryptedList.push({
                     id: rec.id,
                     title: decrypted.title || 'Untitled',
@@ -883,8 +901,8 @@ function setupChangePassword() {
             const normalRecords = await apiFetch('/api/records');
             const reencryptedNormal = [];
             for (const r of normalRecords) {
-                const dec = await decryptRecord(oldKey1, r.ciphertext);
-                const enc = await encryptRecord(newKey1, dec);
+                const dec = await decryptRecord(oldKey1, r.ciphertext, r.id);
+                const enc = await encryptRecord(newKey1, dec, r.id);
                 reencryptedNormal.push({ id: r.id, ciphertext: enc });
             }
             let reencryptedSecret = [];
@@ -903,10 +921,30 @@ function setupChangePassword() {
                 const newSecretKey = await deriveSecretVaultKey(newKey1, newKey2);
                 newSecretVerifier = await deriveSecretVerifier(newKey1, newKey2);
 
+                if (!getSecretVaultKey()) {
+                    const unlockFormData = new FormData();
+                    unlockFormData.append('secret_verifier', oldSecretVerifier);
+                    const unlockResp = await fetch('/secret/unlock', {
+                        method: 'POST',
+                        headers: {
+                            'X-CSRFToken': getCSRFToken(),
+                            'X-Requested-With': 'XMLHttpRequest'
+                        },
+                        body: unlockFormData,
+                        credentials: 'same-origin'
+                    });
+                    const isJson = (unlockResp.headers.get('content-type') || '').includes('application/json');
+                    const unlockData = isJson ? await unlockResp.json().catch(() => ({})) : {};
+                    if (!unlockResp.ok || !unlockData.success) {
+                        throw new Error(unlockData.error || (unlockResp.status === 429 ? 'Too many attempts. Please wait a minute and try again.' : 'Incorrect secret code.'));
+                    }
+                    setSecretVaultKey(oldSecretKey);
+                }
+
                 const secretRecords = await apiFetch('/api/secret/records');
                 for (const r of secretRecords) {
-                    const dec = await decryptRecord(oldSecretKey, r.ciphertext);
-                    const enc = await encryptRecord(newSecretKey, dec);
+                    const dec = await decryptRecord(oldSecretKey, r.ciphertext, r.id);
+                    const enc = await encryptRecord(newSecretKey, dec, r.id);
                     reencryptedSecret.push({ id: r.id, ciphertext: enc });
                 }
             }
@@ -985,11 +1023,17 @@ function setupDeleteAccountModal() {
                 credentials: 'same-origin'
             });
 
-            if (resp.ok) {
+            const isJson = (resp.headers.get('content-type') || '').includes('application/json');
+            const data = isJson ? await resp.json().catch(() => ({})) : {};
+
+            if (resp.ok && data.ok) {
                 clearVaultKeys();
                 window.location.href = '/login';
             } else {
-                showStatus(statusEl, 'Incorrect master password.', true);
+                const fallback = resp.status === 429
+                    ? 'Too many attempts. Please wait a minute and try again.'
+                    : (resp.status === 401 ? 'Incorrect master password.' : `Deletion failed (HTTP ${resp.status}).`);
+                showStatus(statusEl, data.error || fallback, true);
                 submitBtn.disabled = false;
             }
         } catch (err) {

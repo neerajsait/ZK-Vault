@@ -26,9 +26,6 @@
         <p class="card-subtitle">Enter your master password to unlock your encrypted data.</p>
         <form id="login-password-form">
             <input type="hidden" id="login-salt-b64" value="{{ salt }}">
-            {% if after_signup %}
-            <input type="hidden" id="after-signup" value="true">
-            {% endif %}
             <div class="form-group">
                 <label for="vault-password">Vault Master Password</label>
                 <input type="password" id="vault-password" name="vault_password" placeholder="Enter master password"
@@ -85,7 +82,6 @@
             const saltB64 = document.getElementById('login-salt-b64')?.value;
             const submitBtn = document.getElementById('pw-submit-btn');
             const statusEl = document.getElementById('pw-status');
-            const afterSignup = !!document.getElementById('after-signup');
 
             const pwd = pwdInput ? pwdInput.value : '';
             if (!pwd || !saltB64) return;
@@ -123,9 +119,6 @@
 
                 if (resp.ok && data.success) {
                     sessionStorage.setItem('_transient_vault_key', bytesToBase64(key1));
-                    if (afterSignup) {
-                        sessionStorage.setItem('_create_welcome_record', 'true');
-                    }
                     if (statusEl) {
                         statusEl.className = 'status ok';
                         statusEl.textContent = 'Password verified! Opening decrypted vault…';
@@ -134,37 +127,19 @@
                 } else {
                     if (statusEl) {
                         statusEl.className = 'status error';
-                        if (afterSignup) {
-                            statusEl.textContent = 'Incorrect password! Please try again.';
-                            submitBtn.disabled = false;
-                            submitBtn.textContent = 'Unlock & View Decrypted Vault';
-                        } else {
-                            statusEl.textContent = 'Incorrect password! Redirecting to vault in Encrypted Mode…';
-                            setTimeout(() => { window.location.href = '/vault'; }, 1000);
-                        }
-                    } else {
-                        if (!afterSignup) {
-                            setTimeout(() => { window.location.href = '/vault'; }, 1000);
-                        }
+                        statusEl.textContent = data.error || (resp.status === 429 ? 'Too many attempts. Please wait a minute and try again.' : 'Unable to unlock vault. Please try again.');
                     }
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = 'Unlock & View Decrypted Vault';
                 }
             } catch (err) {
                 console.error('Password verification error:', err);
                 if (statusEl) {
                     statusEl.className = 'status error';
-                    if (afterSignup) {
-                        statusEl.textContent = `Error: ${err.message}. Please try again.`;
-                        submitBtn.disabled = false;
-                        submitBtn.textContent = 'Unlock & View Decrypted Vault';
-                    } else {
-                        statusEl.textContent = `Error: ${err.message}. Opening vault in Encrypted Mode…`;
-                        setTimeout(() => { window.location.href = '/vault'; }, 1000);
-                    }
-                } else {
-                    if (!afterSignup) {
-                        setTimeout(() => { window.location.href = '/vault'; }, 1000);
-                    }
+                    statusEl.textContent = `Error: ${err.message}. Please try again.`;
                 }
+                submitBtn.disabled = false;
+                submitBtn.textContent = 'Unlock & View Decrypted Vault';
             }
         });
     });

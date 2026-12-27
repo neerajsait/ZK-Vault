@@ -37,6 +37,31 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  unit-tests:
+    name: Unit & Crypto Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python test deps
+        run: pip install pytest SQLAlchemy==2.0.41
+
+      - name: Run Python unit & security tests
+        run: pytest tests/test_security_units.py -v
+
+      - name: Run JS Web Crypto & UI tests
+        run: node --test tests/test_crypto_and_ui.mjs
+
   test:
     name: Integration Tests
     runs-on: ubuntu-latest

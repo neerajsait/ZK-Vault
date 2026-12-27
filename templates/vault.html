@@ -335,10 +335,10 @@
                 </form>
             </div>
         </div>
-        {% else %}
-        <!-- Sub-view A: Secret Unlock Prompt (if not derived in memory) -->
+        {% endif %}
+        <!-- Sub-view A2: Secret Unlock Prompt (kept in DOM so lock/unlock after setup works without reload) -->
         <div style="display: flex; justify-content: center; padding: 1.5rem 0;">
-            <div id="secret-lock-container" class="auth-card max-480">
+            <div id="secret-lock-container" class="auth-card max-480{% if not has_secret %} hidden{% endif %}">
                 <div class="card-icon" style="color: var(--accent);">🔐</div>
                 <h2>Unlock Secret Vault</h2>
                 <p class="card-subtitle">Enter your secret code (at least 12 characters) to derive your secret vault key.</p>
@@ -353,7 +353,6 @@
                 </form>
             </div>
         </div>
-        {% endif %}
 
         <!-- Sub-view B: Secret Records List (shown once unlocked in memory) -->
         <div id="secret-records-container" class="hidden">
@@ -428,7 +427,7 @@
                         <strong style="color: var(--white);">{{ user.name }}</strong>
                     </div>
                     <div style="margin-bottom: 0.5rem; display: flex; justify-content: space-between;">
-                        <span style="color: var(--text-secondary);">Encrypted Email:</span>
+                        <span style="color: var(--text-secondary);">Email Address:</span>
                         <strong style="color: var(--white);">{{ user_email }}</strong>
                     </div>
                     <div style="display: flex; justify-content: space-between;">
