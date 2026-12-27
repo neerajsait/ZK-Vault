@@ -1,4 +1,6 @@
-# 🔒 zk-vault
+# 🔒 ZK-Vault
+
+[![CI](https://github.com/neerajsait/ZK-Vault/actions/workflows/ci.yml/badge.svg)](https://github.com/neerajsait/ZK-Vault/actions/workflows/ci.yml)
 
 Zero-knowledge encrypted vault for credentials, notes, and files. Encryption and key derivation run in the browser; the server stores ciphertext and a hashed login verifier only.
 
@@ -9,7 +11,7 @@ Zero-knowledge encrypted vault for credentials, notes, and files. Encryption and
 
 ## The Problem
 
-Server-side password managers expose all secrets if the database or admin is compromised. zk-vault keeps keys on the client so a database breach yields only ciphertext.
+Server-side password managers expose all secrets if the database or admin is compromised. ZK-Vault keeps keys on the client so a database breach yields only ciphertext.
 
 ---
 
@@ -21,7 +23,7 @@ Server-side password managers expose all secrets if the database or admin is com
 | Master password | Offline cracker with DB | Argon2id (client) + Argon2id over HMAC'd verifier (server pepper) |
 | Login verifier | DB thief | Argon2id server-side hash + optional HMAC pepper ties hash to server secret |
 | Email addresses | DB thief | AES-GCM encrypted at rest + HMAC-indexed (plaintext never stored) |
-| Sessions | XSS, CSRF, fixation | Nonce-based CSP, CSRF tokens, HttpOnly/Secure/SameSite=Strict, Redis server-side sessions |
+| Sessions | XSS, CSRF, fixation | Nonce-based CSP, CSRF tokens, HttpOnly/SameSite=Strict cookies (Secure when `FORCE_HTTPS=true`), Redis server-side sessions |
 | Accounts | Online brute force | Rate limiting, OTP attempt caps, escalating lockouts (30 min → 24 h → 7 d → 1 yr) |
 
 ### Known Limits (read these)
@@ -31,15 +33,15 @@ Server-side password managers expose all secrets if the database or admin is com
 - **Ciphertext byte-size is stored in cleartext** for quota enforcement — metadata leak.
 - **GeoIP lookup sends alert-email IPs to `ipapi.co`** over HTTPS. Drop `get_ip_location` if you consider this a privacy issue.
 - **Not independently audited.** Use accordingly.
-- **A `docker-compose.yml` is provided** to easily spin up the app, MySQL, and Redis, or you can run it manually.
 
 ---
 
 ## 📊 Cryptographic Sequence Diagrams
 
-The vault divides its operations into three distinct flows to guarantee that raw passwords never touch the wire.
+The vault divides its operations into three distinct flows, designed so that raw passwords never touch the wire.
 
 ### 1. Account Creation & Onboarding
+
 Establishes the user identity, generates the client salt, and registers the server-side login verifiers.
 
 ```mermaid
@@ -56,14 +58,14 @@ sequenceDiagram
     User->>Browser: Enters OTP Code
     Browser->>Server: POST /verify_signup_otp
     Server-->>Browser: Session Verified!
-    
+
     Browser->>Server: GET /set_password/get_salt
     Server-->>Browser: Returns Random Salt (16-byte base64)
-    
+
     User->>Browser: Enters Master Password
     Browser->>Browser: Derive key1 = Argon2id(Password, Salt)
     Browser->>Browser: Derive Login Verifier = HKDF(key1, "login-verifier")
-    
+
     Browser->>Server: POST /create_account (verifier)
     Server->>Server: verifier_hash = Argon2id(HMAC(server_key, verifier))
     Server->>DB: INSERT USER (salt, verifier_hash, encrypted_email)
@@ -72,6 +74,7 @@ sequenceDiagram
 ---
 
 ### 2. Vault Unlocking & Local Session Keys
+
 Logs the user into the server session and establishes the local cryptographic key inside browser memory.
 
 ```mermaid
@@ -88,12 +91,12 @@ sequenceDiagram
     User->>Browser: Enters OTP Code
     Browser->>Server: POST /verify_login
     Server-->>Browser: OTP check passes. Sets temp session.
-    
+
     Browser->>Browser: Retrieve user salt from page load config
     User->>Browser: Enters Master Password
     Browser->>Browser: Derive key1 = Argon2id(Password, Salt)
     Browser->>Browser: Derive Login Verifier = HKDF(key1, "login-verifier")
-    
+
     Browser->>Server: POST /unlock (verifier)
     Server->>Server: Compare verifier_hash using Argon2id
     Server-->>Browser: Match! Sets session['vault_unlocked'] = True
@@ -103,6 +106,7 @@ sequenceDiagram
 ---
 
 ### 3. Encrypted Vault Data Operations
+
 Handles reading and writing of records. Payload data contains both metadata and file attachments.
 
 ```mermaid
@@ -139,9 +143,9 @@ sequenceDiagram
 - **Email encrypted at rest** — AES-GCM + HMAC index; plaintext email never stored in DB
 - **Email addresses masked in log files** — logs show `u***@example.com`, not plaintext
 - **OTP timing-safe comparison** — `hmac.compare_digest` used for all OTP checks
-- **UTC timestamps** — all lockout comparisons use `datetime.utcnow()`
+- **UTC timestamps** — lockout comparisons are done in UTC
 - **CSRF** — Flask-WTF tokens on all forms
-- **Nonce-based CSP** + HSTS + `X-Frame-Options: DENY` + `X-Content-Type-Options: nosniff`
+- **Nonce-based CSP** + `X-Frame-Options: DENY` + `X-Content-Type-Options: nosniff` (HSTS when `FORCE_HTTPS=true`)
 - **Redis server-side sessions** — session data never in browser cookie
 - **Escalating lockouts** — 30 min → 24 h → 7 d → 1 yr after repeated failures, with row locking
 - **Rate limiting** — Flask-Limiter on OTP and login routes
@@ -169,39 +173,55 @@ Redis  ←  sessions, OTP codes, rate limits, activity logs
 - MySQL 8.0+ or MariaDB
 - Redis 7+
 - Node.js & npm (only if modifying frontend assets)
+- Docker (only for the Docker setup below)
 
 ---
 
 ## 🚀 Installation & Setup
 
 ### 1. Generate cryptographic keys
+
 Run this command **three times** to generate three independent 32-byte keys:
-```powershell
+
+```bash
 python -c "import os, base64; print(base64.b64encode(os.urandom(32)).decode())"
 ```
 
 ### 2. Configure `.env`
+
 Copy `.env.example` to `.env` and fill in your generated keys and SMTP credentials.
-```powershell
-cp .env.example .env
+
+```bash
+cp .env.example .env        # bash/macOS/Linux
+Copy-Item .env.example .env # PowerShell
 ```
 
+> [!WARNING]
+> Set `FORCE_HTTPS=true` in production. With `false`, session cookies are not marked Secure and HSTS is off. `false` is for local development only.
+
 ### 3. Run with Docker (Recommended)
-Make sure Docker Desktop is running, then just run:
-```powershell
-docker-compose up -d --build
+
+Make sure Docker is running, then run:
+
+```bash
+docker compose up -d --build
 ```
+
 Open [http://127.0.0.1:5000](http://127.0.0.1:5000). The database and Redis will be created automatically.
 
 ---
 
-### 3 (Alternative). Run Manually without Docker
+### Alternative: Run manually without Docker
+
+#### 1. Create the database
+
 ```sql
 CREATE DATABASE secure_vault CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ```
 
-### 2. Set up Python virtual environment
-```powershell
+#### 2. Set up Python virtual environment
+
+```bash
 python -m venv .venv
 
 # Activate (PowerShell)
@@ -213,74 +233,37 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 3. Generate cryptographic keys
+#### 3. Generate cryptographic keys
+
 Run this command **three times** to generate three independent 32-byte keys:
-```powershell
+
+```bash
 python -c "import os, base64; print(base64.b64encode(os.urandom(32)).decode())"
 ```
 
-### 4. Configure `.env`
-Copy `.env.example` and fill in your values:
-```powershell
-cp .env.example .env
-```
+#### 4. Configure `.env`
 
-```env
-# Flask
-SECRET_KEY=<32-byte-random-string>
-WTF_CSRF_SECRET_KEY=<another-32-byte-random-string>
-FORCE_HTTPS=false
+fill in your values in the '.env.example' and rename it as '.env' 
 
-# Cryptographic keys (base64, 32 bytes each)
-VERIFIER_HMAC_KEY=<generated-key-1>
-EMAIL_ENCRYPTION_KEY=<generated-key-2>
-EMAIL_INDEX_KEY=<generated-key-3>
 
-# Redis
-REDIS_URL=redis://localhost:6379/0
+#### 5. Run
 
-# MySQL
-MYSQL_HOST=localhost
-MYSQL_USER=your_mysql_user
-MYSQL_PASSWORD=your_mysql_password
-MYSQL_DB=secure_vault
-
-# SMTP (Gmail App Password recommended)
-MAIL_SERVER=smtp.gmail.com
-MAIL_PORT=587
-MAIL_USE_TLS=True
-MAIL_USERNAME=your_sender@gmail.com
-MAIL_PASSWORD=your_app_password
-
-# Quotas
-MAX_RECORDS_PER_USER=1000
-MAX_STORAGE_PER_USER_MB=100
-```
-
-### 5. Run
-```powershell
+```bash
 python app.py
 ```
-Open [http://127.0.0.1:5000](http://127.0.0.1:5000).
 
-### 6. Reset database (development only)
-```powershell
-python wipe_db.py
-```
-Prompts for confirmation. Never run in production.
+Open [http://127.0.0.1:5000](http://127.0.0.1:5000).
 
 ---
 
 ## 🧪 Verification & Testing
 
-### Integration test
-Requires a running Flask server and Redis. Reads OTP codes directly from Redis (no real email needed):
-```powershell
-python test_app.py
-```
+CI runs `pytest`, `bandit`, `pip-audit` and `gitleaks` on every push.
 
 ### CI (GitHub Actions)
+
 Every push runs:
+
 - `pytest` — integration tests
 - `bandit` — static security analysis
 - `pip-audit` — dependency vulnerability scan
@@ -288,21 +271,20 @@ Every push runs:
 
 See `.github/workflows/ci.yml`.
 
-> [!NOTE]
-> CI test results and `bandit`/`pip-audit` output will be pasted here once a run completes on the public repo.
-
 ---
 
 ## Structure
 
 ```
-s/
+ZK-Vault/
 ├── app.py               # Flask application
-├── test_app.py          # Integration test script
-├── wipe_db.py           # Dev DB reset utility
-├── mysql.txt            # Schema reference (for manual inspection)
 ├── requirements.txt     # Python dependencies
-├── .env.example         # Environment variable template
+├── package.json         # Frontend asset dependencies
+├── .env                 # Environment variable template
+├── Dockerfile
+├── docker-compose.yml
+├── SECURITY.md
+├── LICENSE
 ├── static/              # Client-side JS (Argon2 WASM, AES-GCM)
 ├── templates/           # Jinja2 HTML templates
 └── .github/
@@ -317,6 +299,7 @@ s/
 All `/api/` endpoints require `session['vault_unlocked'] == True`.
 
 ### Authentication
+
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/request_signup_otp` | Send OTP to email for signup |
@@ -328,6 +311,7 @@ All `/api/` endpoints require `session['vault_unlocked'] == True`.
 | `POST` | `/unlock` | Verify login verifier and unlock vault |
 
 ### Vault Operations
+
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/api/records` | List all records (ciphertext) |
@@ -337,6 +321,7 @@ All `/api/` endpoints require `session['vault_unlocked'] == True`.
 | `GET` | `/api/records/<id>/file/<int:idx>` | Fetch file payload within a record |
 
 ### Secret Partition
+
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/api/secret/get_salt` | Fetch second vault salt |
@@ -347,6 +332,7 @@ All `/api/` endpoints require `session['vault_unlocked'] == True`.
 | `DELETE` | `/api/secret/records/<id>` | Delete secret record |
 
 ### Utilities
+
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/api/change_password` | Client-side re-encrypt + batch update |
@@ -361,6 +347,7 @@ All `/api/` endpoints require `session['vault_unlocked'] == True`.
 **`RedisError: Connection Refused`** — Redis is not running. Start it with `redis-server`.
 
 **`OperationalError: Unknown database 'secure_vault'`** — Create the DB manually:
+
 ```sql
 CREATE DATABASE secure_vault;
 ```
@@ -369,20 +356,13 @@ CREATE DATABASE secure_vault;
 
 ---
 
-## 🗺️ Roadmap
-
-- [ ] Alembic migrations (replace `create_all` + `ALTER TABLE at import`)
-- [x] Docker Compose file
-- [ ] Subresource Integrity (SRI) for client bundle
-- [ ] WebAuthn second factor
-- [ ] Independent security review
-
----
-
 ## Author
 
 **Tiruveedhi Neeraj Venkata Sai**
+
 - GitHub: [@neerajsait](https://github.com/neerajsait)
+- LinkedIn: [neerajsait](https://www.linkedin.com/in/neerajsait/)
+- Portfolio: [neerajsait.netlify.app](https://neerajsait.netlify.app/)
 
 ## License
 
