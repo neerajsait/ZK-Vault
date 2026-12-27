@@ -11,6 +11,8 @@ services:
       # These overrides ensure the app connects to the containers, not localhost
       - REDIS_URL=redis://redis:6379/0
       - MYSQL_HOST=db
+      # Keep 0 unless a trusted reverse proxy fronts the web container
+      - TRUST_PROXY_HOPS=${TRUST_PROXY_HOPS:-0}
     depends_on:
       db:
         condition: service_healthy

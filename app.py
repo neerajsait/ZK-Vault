@@ -50,7 +50,18 @@ logger = logging.getLogger(__name__)
 # Flask app setup
 app = Flask(__name__)
 
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+# Only trust X-Forwarded-* headers when explicitly running behind reverse proxy hop(s).
+_trust_proxy_hops = int(os.getenv('TRUST_PROXY_HOPS', '0'))
+if _trust_proxy_hops < 0:
+    raise ValueError("TRUST_PROXY_HOPS must be >= 0")
+if _trust_proxy_hops > 0:
+    app.wsgi_app = ProxyFix(
+        app.wsgi_app,
+        x_for=_trust_proxy_hops,
+        x_proto=_trust_proxy_hops,
+        x_host=_trust_proxy_hops,
+        x_prefix=_trust_proxy_hops,
+    )
 
 if not os.getenv('SECRET_KEY'):
     raise RuntimeError("SECRET_KEY environment variable must be set")

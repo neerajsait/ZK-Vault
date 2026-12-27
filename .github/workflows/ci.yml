@@ -27,7 +27,7 @@ jobs:
           pip install bandit pip-audit
 
       - name: Run bandit (static security analysis)
-        run: bandit -r app.py -ll --exit-zero
+        run: bandit -r app.py -ll
 
       - name: Run pip-audit (dependency vulnerability scan)
         run: pip-audit --requirement requirements.txt
@@ -53,8 +53,10 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install Python test deps
-        run: pip install pytest SQLAlchemy==2.0.41
+      - name: Install Python app and test deps
+        run: |
+          pip install -r requirements.txt
+          pip install pytest
 
       - name: Run Python unit & security tests
         run: pytest tests/test_security_units.py -v
@@ -105,6 +107,8 @@ jobs:
 
       - name: Run integration tests
         env:
+          ENABLE_INTEGRATION_TESTS: "1"
+          TRUST_PROXY_HOPS: "0"
           SECRET_KEY: ci-test-secret-key-32-bytes-long-!!
           WTF_CSRF_SECRET_KEY: ci-test-csrf-key-32-bytes-long-!!!!
           VERIFIER_HMAC_KEY: ${{ secrets.CI_VERIFIER_HMAC_KEY || 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' }}
@@ -121,4 +125,6 @@ jobs:
           MAIL_USERNAME: test@example.com
           MAIL_PASSWORD: test
           FORCE_HTTPS: "false"
-        run: pytest test_app.py -v --tb=short || true
+        run: |
+          alembic upgrade head
+          pytest tests/test_app_integration.py -v --tb=short
